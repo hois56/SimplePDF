@@ -40,6 +40,11 @@ enum Cmd {
     Open,
     Unlock(PathBuf, String),
     SelectTab(usize),
+    DetachTab(usize),
+    DragTab(usize, TabGrab),
+    ReturnTab,
+    SplitTabs(usize, usize),
+    EndSplit,
     CloseTab(usize),
     CloseCurrent,
     New,
@@ -505,6 +510,11 @@ impl DocumentTab {
             | Cmd::New
             | Cmd::Unlock(..)
             | Cmd::SelectTab(_)
+            | Cmd::DetachTab(_)
+            | Cmd::DragTab(..)
+            | Cmd::ReturnTab
+            | Cmd::SplitTabs(..)
+            | Cmd::EndSplit
             | Cmd::CloseTab(_)
             | Cmd::CloseCurrent => self.cmd = Some(cmd),
             Cmd::Save => {
@@ -974,7 +984,7 @@ impl DocumentTab {
                 if right > left + 8. {
                     let free =
                         Rect::from_min_max(pos2(left + 3., r.top()), pos2(right - 3., r.bottom()));
-                    if titles.len() > 1 {
+                    if !titles.is_empty() {
                         if let Some(command) = tab_strip(ui, free, titles, active) {
                             self.cmd = Some(command);
                         }
@@ -1102,6 +1112,10 @@ impl DocumentTab {
 include!("properties.rs");
 include!("view.rs");
 include!("tabs.rs");
+include!("floating.rs");
+include!("native_tab_move.rs");
+include!("split.rs");
+include!("window_verify.rs");
 include!("keyboard_verify.rs");
 include!("blur_verify.rs");
 include!("row_verify.rs");

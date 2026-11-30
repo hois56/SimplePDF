@@ -374,7 +374,7 @@ impl DocumentTab {
     }
     fn search_ui(&mut self, ctx: &egui::Context) -> Result<()> {
         let width = (self.view.width() - 33.).clamp(146., 344.);
-        Area::new(Id::new("find_overlay"))
+        Area::new(Id::new(("find_overlay", self.id)))
             .order(Order::Foreground)
             .fixed_pos(pos2(self.view.right() - width - 19., self.view.top() + 7.))
             .show(ctx, |ui| {
@@ -471,7 +471,7 @@ impl DocumentTab {
             && self.error.is_empty()
             && !self.font_picker
             && ctx.memory(|m| {
-                !m.any_popup_open() && m.focused().is_none_or(|id| id == Id::new("pdf_canvas"))
+                !m.any_popup_open() && m.focused().is_none_or(|id| id == self.canvas_id())
             })
     }
 
@@ -635,12 +635,12 @@ impl DocumentTab {
                 (self.count() - 1, usize::MAX),
                 None,
             ));
-            ctx.memory_mut(|mem| mem.request_focus(Id::new("pdf_canvas")));
+            ctx.memory_mut(|mem| mem.request_focus(self.canvas_id()));
             return Ok(());
         }
         if self.mode == Mode::View
             && self.selection.is_some()
-            && ctx.memory(|m| m.has_focus(Id::new("pdf_canvas")))
+            && ctx.memory(|m| m.has_focus(self.canvas_id()))
             && (ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy)))
                 || (m.command && key(Key::C)))
         {
@@ -1064,7 +1064,13 @@ impl DocumentTab {
         }
         Ok(())
     }
+    fn canvas_id(&self) -> Id {
+        Id::new(("pdf_canvas", self.id))
+    }
     fn canvas(&mut self, ui: &mut Ui) -> Result<()> {
+        self.canvas_with_overlay(ui, true)
+    }
+    fn canvas_with_overlay(&mut self, ui: &mut Ui, active: bool) -> Result<()> {
         let viewport = ui.max_rect();
         self.view = viewport;
         let ctx = ui.ctx().clone();
@@ -1110,7 +1116,7 @@ impl DocumentTab {
         } else {
             Sense::click_and_drag()
         };
-        let bg = ui.interact(viewport, Id::new("pdf_canvas"), sense);
+        let bg = ui.interact(viewport, self.canvas_id(), sense);
         if bg.has_focus() {
             ctx.memory_mut(|m| {
                 m.set_focus_lock_filter(
@@ -1529,7 +1535,9 @@ impl DocumentTab {
                     );
                 }
             }
-            self.inline(ui, i, r, page_scale)?;
+            if active {
+                self.inline(ui, i, r, page_scale)?;
+            }
         }
         if Instant::now() < self.quality {
             ctx.request_repaint_after(self.quality.saturating_duration_since(Instant::now()));
@@ -1574,7 +1582,11 @@ impl DocumentTab {
             } as f32;
             let y = track.top() + (row as f32 + local) / intervals * travel;
             let thumb = Rect::from_min_size(pos2(track.left() + 3., y), vec2(6., thumb_h));
-            let rb = ui.interact(track, Id::new("overlay_scroll"), Sense::click_and_drag());
+            let rb = ui.interact(
+                track,
+                Id::new(("overlay_scroll", self.id)),
+                Sense::click_and_drag(),
+            );
             ui.painter().rect_filled(
                 thumb,
                 3.,
@@ -1610,7 +1622,7 @@ impl DocumentTab {
     fn dialogs(&mut self, ctx: &egui::Context) {
         if !self.error.is_empty() {
             Window::new("SimplePDF")
-                .id(Id::new("error"))
+                .id(Id::new(("error", self.id)))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1708,7 +1720,7 @@ impl DocumentTab {
             }
         }
         if self.job.is_some() {
-            Area::new(Id::new("busy"))
+            Area::new(Id::new(("busy", self.id)))
                 .anchor(Align2::CENTER_TOP, vec2(0., 43.))
                 .show(ctx, |ui| {
                     Frame::popup(ui.style()).show(ui, |ui| {

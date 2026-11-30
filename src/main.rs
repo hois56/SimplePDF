@@ -50,8 +50,12 @@ fn run() -> Result<()> {
         }
         return result;
     }
-    let smoke = args.first().is_some_and(|s| s == "--ui-check");
-    let (inbox, paths) = if smoke {
+    let workspace_smoke = args.first().is_some_and(|s| s == "--ui-workspace-check");
+    let smoke = workspace_smoke || args.first().is_some_and(|s| s == "--ui-check");
+    let draft = args.first().is_some_and(|s| s == "--draft");
+    let (inbox, paths) = if draft {
+        (None, args.iter().skip(1).map(PathBuf::from).collect())
+    } else if smoke {
         let paths = args
             .get(1)
             .into_iter()
@@ -75,7 +79,7 @@ fn run() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("SimplePDF")
+            .with_title(if draft { "SimplePDF 동작 테스트" } else { "SimplePDF" })
             .with_inner_size([1150., 790.])
             .with_min_inner_size([700., 360.])
             .with_decorations(false)
@@ -92,9 +96,8 @@ fn run() -> Result<()> {
                 app.inbox = Some(inbox);
             }
             Ok(match shot {
-                Some(output) => {
-                    Box::new(verify::WindowCheck::new(app, output)) as Box<dyn eframe::App>
-                }
+                Some(output) => Box::new(verify::WindowCheck::new(app, output, workspace_smoke))
+                    as Box<dyn eframe::App>,
                 None => Box::new(app),
             })
         }),
@@ -105,7 +108,7 @@ fn main() {
     if let Err(e) = run() {
         if std::env::args_os()
             .nth(1)
-            .is_some_and(|a| a == "--convert" || a == "--self-test")
+            .is_some_and(|a| a == "--convert" || a == "--self-test" || a == "--ui-workspace-check")
         {
             eprintln!("{e:#}");
         } else {

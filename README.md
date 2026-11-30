@@ -2,7 +2,14 @@
 
 Windows에서 PDF를 읽고, 문구를 직접 수정하고, Word·Excel·이미지로 변환하는 데스크톱 앱입니다. 문서는 PC에서 처리하며, PDF 보기와 편집에 계정이 필요하지 않습니다.
 
-**[Windows x64 설치 파일 다운로드](https://github.com/hois56/SimplePDF/releases/download/v1.0.9/SimplePDF-Setup-1.0.9.exe)** · [포터블 ZIP (이전 버전 1.0.3)](https://github.com/hois56/SimplePDF/releases/download/v1.0.3/SimplePDF-1.0.3-portable.zip)
+**[Windows x64 설치 파일 다운로드](https://github.com/hois56/SimplePDF/releases/download/v1.1.0/SimplePDF-Setup-1.1.0.exe)** · [포터블 ZIP (이전 버전 1.0.3)](https://github.com/hois56/SimplePDF/releases/download/v1.0.3/SimplePDF-1.0.3-portable.zip)
+
+## 1.1.0 (2026-11-30)
+
+- 탭을 드래그하는 중에 바로 별도 일반 창으로 분리됩니다. 원래 창이 최대화된 상태라면 그대로 유지됩니다.
+- 분리한 창을 탭 표시줄로 다시 가져오면 탭으로 합칠 수 있습니다. 분리한 창을 화면 상단으로 끌면 Windows 기본 최대화를 사용할 수 있습니다.
+- 두 PDF를 나란히 표시하고, 동시 스크롤을 켜거나 끌 수 있습니다.
+
 
 ## 사용하기
 

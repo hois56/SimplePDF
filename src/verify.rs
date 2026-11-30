@@ -215,7 +215,14 @@ pub fn run(dir: &Path) -> Result<()> {
         passed.push("연속 휠·프레임 내 합산·방향 반전·첫 프레임 즉시 전환·두 페이지·정밀 스크롤·축소 및 DPI별 픽셀 정렬");
         crate::app::verify_controls(&file)?;
         crate::app::verify_table_row_drag()?;
-        passed.push("열 우선 PDF 표: 화면 가로 행 드래그, 역방향, 셀 사이 공백, 복사, 세로 선택 유지");
+        crate::app::verify_split_layout()?;
+        crate::app::verify_split_scroll()?;
+        passed.push("분할 동시 스크롤 전환·양방향·페이지 이동·독립 확대");
+        crate::app::verify_window_workspace()?;
+        passed.push("탭 분리·합치기 상태 보존, 문서 분할 렌더·클릭 포커스·탭 교체·닫기");
+        passed.push(
+            "열 우선 PDF 표: 화면 가로 행 드래그, 역방향, 셀 사이 공백, 복사, 세로 선택 유지",
+        );
         passed.push("기본·2배 확대에서 본문 정방향·역방향 드래그 선택과 복사, 페이지 위치 유지");
         passed.push("화면 맞춤·휠 줌/스크롤·두 페이지·연속 Enter/Shift+Enter 검색 순환·한영 글꼴 검색과 선택·문구별 실행 취소와 다시 실행·책갈피 패널 경계");
         let second = tmp.path().join("여러 쪽.pdf");
@@ -424,13 +431,19 @@ pub struct WindowCheck {
     app: crate::app::App,
     output: std::path::PathBuf,
     frames: u32,
+    workspace: bool,
+    stage: u8,
+    captured: bool,
 }
 impl WindowCheck {
-    pub fn new(app: crate::app::App, output: std::path::PathBuf) -> Self {
+    pub fn new(app: crate::app::App, output: std::path::PathBuf, workspace: bool) -> Self {
         Self {
             app,
             output,
             frames: 0,
+            workspace,
+            stage: 0,
+            captured: false,
         }
     }
 }
@@ -439,7 +452,23 @@ impl eframe::App for WindowCheck {
         use eframe::egui::{Event, ViewportCommand};
         self.app.update(ctx, frame);
         self.frames += 1;
-        if self.frames == 5 {
+        if self.workspace {
+            let mut result = self
+                .app
+                .native_workspace_probe(ctx, &mut self.stage, self.captured);
+            if self.frames > 150 && result.as_ref().is_ok_and(|done| !done) {
+                result = Err(anyhow::anyhow!("native workspace verification timed out"));
+            }
+            if !result.as_ref().is_ok_and(|done| !done) {
+                let msg = match result {
+                    Ok(_) => "PASS".into(),
+                    Err(e) => format!("FAIL: {e:#}"),
+                };
+                let _ = std::fs::write(self.output.with_extension("txt"), msg);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        } else if self.frames == 5 {
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
         }
         if let Some(image) = ctx.input(|i| {
@@ -460,7 +489,10 @@ impl eframe::App for WindowCheck {
                 image::ColorType::Rgba8,
             )
             .expect("test screenshot");
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+            self.captured = true;
+            if !self.workspace {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(70));
     }
