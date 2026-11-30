@@ -1,4 +1,5 @@
 struct TabLabel {
+    id: u64,
     title: String,
     detail: String,
     movable: bool,
@@ -51,8 +52,17 @@ fn tab_strip(ui: &mut Ui, area: Rect, labels: &[TabLabel], active: usize) -> Opt
         if tab.middle_clicked() || cross.clicked() {
             action = Some(Cmd::CloseTab(n));
         }
+        if label.detached {
+            let key = child_tab_id(ui.ctx().viewport_id());
+            ui.ctx().data_mut(|d| d.insert_temp(key, body));
+        }
         if label.movable && tab.drag_started_by(PointerButton::Primary) {
-            action = Some(Cmd::DragTab(n));
+            let at = ui
+                .input(|i| i.pointer.press_origin())
+                .or(tab.interact_pointer_pos())
+                .unwrap_or(body.center());
+            let grab = TabGrab::new(body, at, area, ui.ctx().screen_rect().width());
+            action = Some(Cmd::DragTab(n, grab));
         }
         if tab.dragged_by(PointerButton::Primary) {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
@@ -132,6 +142,9 @@ fn tab_strip(ui: &mut Ui, area: Rect, labels: &[TabLabel], active: usize) -> Opt
                 Color32::from_rgb(211, 220, 232),
             );
         }
+        if !label.detached {
+            paint_dock_motion(ui, label.id, rect);
+        }
         let c = close.center();
         let stroke = Stroke::new(1.4_f32, Color32::from_rgb(63, 73, 88));
         paint.line_segment([c - vec2(3., 3.), c + vec2(3., 3.)], stroke);
@@ -178,6 +191,7 @@ pub struct App {
     closing: bool,
     floating: Vec<FloatingTab>,
     tab_drag: Option<DragSource>,
+    tab_grab: TabGrab,
     split: Option<[u64; 2]>,
     split_ratio: f32,
     split_sync_scroll: bool,
@@ -215,6 +229,7 @@ impl App {
             closing: false,
             floating: vec![],
             tab_drag: None,
+            tab_grab: TabGrab::default(),
             split: None,
             split_ratio: 0.5,
             split_sync_scroll: false,
@@ -380,9 +395,10 @@ impl App {
             Cmd::Unlock(path, pass) => self.open_path(path, &pass, ctx)?,
             Cmd::SelectTab(i) => self.select(i, ctx),
             Cmd::DetachTab(i) => self.detach(i, None, ctx)?,
-            Cmd::DragTab(i) => {
+            Cmd::DragTab(i, grab) => {
                 if let Some(tab) = self.tabs.get(i).filter(|tab| tab.doc.is_some()) {
                     if self.tab_drag.is_none() && native_strip(ctx).is_some() {
+                        self.tab_grab = grab;
                         self.tab_drag = Some(DragSource::Main(tab.id));
                     }
                 }

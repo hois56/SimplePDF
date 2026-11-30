@@ -4,6 +4,9 @@ struct FloatingTab {
     full: bool,
     initial_position: Option<Pos2>,
     last_follow_position: Option<Pos2>,
+    snap_preview: bool,
+    pending_maximize: Option<Pos2>,
+    maximized: bool,
 }
 
 impl FloatingTab {
@@ -22,6 +25,7 @@ impl TabLabel {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| title.clone());
         Self {
+            id: tab.id,
             title,
             detail,
             movable: tab.doc.is_some(),
@@ -94,8 +98,14 @@ fn native_drag_cursor() -> Option<(Pos2, bool)> {
     None
 }
 
-fn follow_position(cursor: Pos2, drop_strip: Rect, root_scale: f32, window_scale: f32) -> Pos2 {
-    let mut pos = (cursor.to_vec2() / window_scale).to_pos2() - vec2(170., 16.);
+fn follow_position(
+    cursor: Pos2,
+    drop_strip: Rect,
+    root_scale: f32,
+    window_scale: f32,
+    anchor: Vec2,
+) -> Pos2 {
+    let mut pos = (cursor.to_vec2() / window_scale).to_pos2() - anchor;
     if drop_strip.expand(9. * root_scale).contains(cursor) {
         // Keep the primary tab strip visible as a drop target beneath the pointer.
         pos.y = (drop_strip.bottom() + 8. * root_scale) / window_scale;
@@ -173,6 +183,9 @@ impl App {
             full: false,
             initial_position: position,
             last_follow_position: position,
+            snap_preview: false,
+            pending_maximize: None,
+            maximized: false,
         };
         let view = float.viewport();
         self.floating.push(float);
@@ -232,6 +245,8 @@ impl App {
                 if class == ViewportClass::Embedded {
                     return;
                 }
+                if let Some(pos) = entry.pending_maximize.take() { view_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos)); view_ctx.send_viewport_cmd(ViewportCommand::Maximized(true)); }
+                entry.maximized = view_ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                 entry.tab.poll_job(view_ctx);
                 let dragging_here = matches!(self.tab_drag, Some(DragSource::Floating(tab) | DragSource::TornOff(tab)) if tab == id);
                 if dragging_here && view_ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -249,6 +264,15 @@ impl App {
                 let cmd_w = view_ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W));
                 let captions = [TabLabel::from_tab(&entry.tab, true, false)];
                 entry.tab.draw(view_ctx, &captions, 0, &mut entry.full);
+                if entry.snap_preview {
+                    Area::new(Id::new(("snap_preview", id))).interactable(false)
+                        .anchor(Align2::CENTER_TOP, vec2(0., 49.))
+                        .show(view_ctx, |ui| {
+                            Frame::popup(ui.style()).fill(Color32::from_rgb(231, 240, 255)).show(ui, |ui| {
+                                ui.label("놓으면 최대화");
+                            });
+                        });
+                }
                 native_strip_visible = native_strip(view_ctx).is_some();
                 let cmd = entry.tab.cmd.take();
                 if cmd_w {
@@ -283,8 +307,12 @@ impl App {
                         merge.push(id);
                         Ok(())
                     }
-                    Cmd::DragTab(_) => {
+                    Cmd::DragTab(_, grab) => {
                         if native_strip_visible && self.tab_drag.is_none() {
+                            if entry.maximized {
+                                ctx.send_viewport_cmd_to(view, ViewportCommand::Maximized(false));
+                            }
+                            self.tab_grab = grab;
                             self.tab_drag = Some(DragSource::Floating(id));
                             entry.last_follow_position = None;
                             ctx.request_repaint();
@@ -365,7 +393,13 @@ impl App {
                 if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
                     self.detach(
                         index,
-                        Some(follow_position(cursor, target, scale, scale)),
+                        Some(follow_position(
+                            cursor,
+                            target,
+                            scale,
+                            scale,
+                            self.tab_grab.estimate(),
+                        )),
                         ctx,
                     )?;
                     self.tab_drag = Some(DragSource::TornOff(id));
@@ -378,7 +412,13 @@ impl App {
                 let child_scale = ctx
                     .data(|d| d.get_temp::<(Rect, f32)>(key))
                     .map_or(scale, |(_, px)| px);
-                let pos = follow_position(cursor, target, scale, child_scale);
+                let child_key = child_tab_id(view);
+                let bounds = ctx.data(|d| d.get_temp::<Rect>(child_key));
+                let anchor =
+                    bounds.map_or_else(|| self.tab_grab.estimate(), |r| self.tab_grab.in_tab(r));
+                let pos = follow_position(cursor, target, scale, child_scale, anchor);
+                entry.snap_preview =
+                    !target.contains(cursor) && native_snap_target(cursor).is_some();
                 if entry
                     .last_follow_position
                     .is_none_or(|old| old.distance_sq(pos) > 0.2)
@@ -400,22 +440,176 @@ impl App {
         scale: f32,
         ctx: &egui::Context,
     ) -> Result<()> {
+        let can_dock = target.contains(screen)
+            || (native_snap_target(screen).is_none() && target.expand(9. * scale).contains(screen));
         match source {
-            DragSource::Floating(id) | DragSource::TornOff(id)
-                if target.expand(9. * scale).contains(screen) =>
-            {
-                self.rejoin(id, ctx)
+            DragSource::Floating(id) | DragSource::TornOff(id) => {
+                if let Some(f) = self.floating.iter_mut().find(|f| f.tab.id == id) {
+                    f.snap_preview = false;
+                }
+                if can_dock {
+                    self.animated_rejoin(id, screen, target, scale, ctx);
+                } else if let Some(work) = native_snap_target(screen) {
+                    self.maximize_floating(id, work, scale, ctx);
+                }
             }
             DragSource::Main(id) if !target.expand2(vec2(10., 7.) * scale).contains(screen) => {
                 if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
-                    // Use the platform's default placement when coordinates are not available.
-                    // The hint is in monitor-scaled points, independent of document page zoom.
-                    let location = follow_position(screen, target, scale, scale);
+                    let location =
+                        follow_position(screen, target, scale, scale, self.tab_grab.estimate());
                     self.detach(index, Some(location), ctx)?;
+                    if let Some(work) = native_snap_target(screen) {
+                        self.maximize_floating(id, work, scale, ctx);
+                    }
                 }
             }
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TabGrab {
+    relative: Vec2,
+    estimate: Vec2,
+}
+impl Default for TabGrab {
+    fn default() -> Self {
+        Self {
+            relative: vec2(0.5, 0.5),
+            estimate: vec2(430., 20.),
+        }
+    }
+}
+impl TabGrab {
+    fn new(body: Rect, at: Pos2, strip: Rect, source_width: f32) -> Self {
+        let delta = (at - body.min) / body.size().max(vec2(1., 1.));
+        let relative = delta.clamp(Vec2::ZERO, Vec2::splat(1.));
+        let center = strip.center().x + (960. - source_width) * 0.5;
+        // A single default-width tab is centered, with its close affordance excluded.
+        let estimate = vec2(
+            center - 91. + relative.x * 161.,
+            body.top() + relative.y * body.height(),
+        );
+        Self { relative, estimate }
+    }
+    fn estimate(&self) -> Vec2 {
+        self.estimate
+    }
+    fn in_tab(&self, body: Rect) -> Vec2 {
+        body.min.to_vec2() + self.relative * body.size()
+    }
+}
+
+fn child_tab_id(view: ViewportId) -> Id {
+    Id::new(("simplepdf_floating_tab_body", view))
+}
+
+#[derive(Clone)]
+struct DockMotion {
+    tab_id: u64,
+    start: Rect,
+    time: f64,
+}
+
+const DOCK_MOTION_ID: &str = "simplepdf_dock_motion";
+const DOCK_DURATION: f64 = 0.19;
+
+fn dock_frame(start: Rect, end: Rect, progress: f32) -> Rect {
+    let t = 1. - (1. - progress.clamp(0., 1.)).powi(3);
+    let center = start.center() + (end.center() - start.center()) * t;
+    let size = start.size() + (end.size() - start.size()) * t;
+    Rect::from_center_size(center, size)
+}
+
+fn paint_dock_motion(ui: &Ui, tab_id: u64, end: Rect) {
+    let ctx = ui.ctx();
+    let id = Id::new(DOCK_MOTION_ID);
+    let Some(a) = ctx
+        .data(|d| d.get_temp::<DockMotion>(id))
+        .filter(|a| a.tab_id == tab_id)
+    else {
+        return;
+    };
+    let elapsed = ctx.input(|i| i.time) - a.time;
+    if elapsed >= DOCK_DURATION {
+        ctx.data_mut(|d| d.remove::<DockMotion>(id));
+        return;
+    }
+    let p = (elapsed.max(0.) / DOCK_DURATION) as f32;
+    let r = dock_frame(a.start, end, p);
+    let painter = ctx.layer_painter(LayerId::new(Order::Foreground, id));
+    painter.rect_filled(
+        r.translate(vec2(0., 3. * (1. - p))),
+        6.,
+        Color32::from_black_alpha((34. * (1. - p)) as u8),
+    );
+    painter.rect_filled(
+        r,
+        6.,
+        Color32::from_rgba_unmultiplied(174, 211, 250, (210. * (1. - p)) as u8),
+    );
+    painter.rect_stroke(
+        r,
+        6.,
+        Stroke::new(
+            1.5_f32,
+            Color32::from_rgba_unmultiplied(40, 102, 178, (220. * (1. - p * p)) as u8),
+        ),
+        StrokeKind::Inside,
+    );
+    ctx.request_repaint_after(Duration::from_millis(16));
+}
+
+impl App {
+    fn animated_rejoin(
+        &mut self,
+        id: u64,
+        cursor: Pos2,
+        strip: Rect,
+        scale: f32,
+        ctx: &egui::Context,
+    ) {
+        if let Some(float) = self.floating.iter().find(|f| f.tab.id == id) {
+            if let Some(root) = ctx.input(|i| i.viewport().inner_rect) {
+                let key = strip_id(float.viewport());
+                let source = ctx
+                    .data(|d| d.get_temp::<(Rect, f32)>(key))
+                    .map(|(r, _)| r.center())
+                    .unwrap_or(cursor + vec2(0., 40. * scale));
+                let local = (source.to_vec2() / scale).to_pos2() - root.min.to_vec2();
+                let local_bottom = strip.bottom() / scale - root.top();
+                let center = pos2(
+                    local.x.clamp(100., (root.width() - 100.).max(100.)),
+                    local.y.max(local_bottom + 37.),
+                );
+                let start = Rect::from_center_size(center, vec2(220., 49.));
+                let time = ctx.input(|i| i.time);
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        Id::new(DOCK_MOTION_ID),
+                        DockMotion {
+                            tab_id: id,
+                            start,
+                            time,
+                        },
+                    )
+                });
+            }
+        }
+        self.rejoin(id, ctx);
+    }
+
+    fn maximize_floating(&mut self, id: u64, work: Rect, root_scale: f32, ctx: &egui::Context) {
+        if let Some(f) = self.floating.iter_mut().find(|f| f.tab.id == id) {
+            let key = strip_id(f.viewport());
+            let scale = ctx
+                .data(|d| d.get_temp::<(Rect, f32)>(key))
+                .map_or(root_scale, |(_, scale)| scale);
+            // Move to the intended monitor before applying the native maximized state.
+            f.pending_maximize = Some(((work.min.to_vec2() + vec2(20., 20.)) / scale).to_pos2());
+            ctx.request_repaint();
+        }
     }
 }

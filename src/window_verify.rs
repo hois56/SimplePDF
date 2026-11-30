@@ -135,6 +135,8 @@ impl App {
                 let id = self.tabs[1].id;
                 let (target, scale) = native_strip(ctx).context("root window tab strip")?;
                 let pointer = target.center() + vec2(-70., 135.) * scale;
+                let body = Rect::from_min_size(pos2(100., 8.), vec2(161., 28.));
+                self.tab_grab = TabGrab::new(body, pos2(230., 17.), body, 1150.);
                 self.tab_drag = Some(DragSource::Main(id));
                 self.advance_tab_pointer(pointer, true, target, scale, ctx)?;
                 ensure!(
@@ -195,10 +197,77 @@ impl App {
                     self.floating.is_empty() && self.tabs.len() == 2,
                     "native document rejoin"
                 );
+                let motion = ctx.data(|d| d.get_temp::<DockMotion>(Id::new(DOCK_MOTION_ID)));
+                ensure!(
+                    motion.is_some(),
+                    "native rejoin schedules visible docking motion"
+                );
+                *stage = 6;
+            }
+            #[cfg(windows)]
+            6 => {
+                let (target, scale) = native_strip(ctx).context("root window tab strip")?;
+                self.detach(1, None, ctx)?;
+                let id = self.floating[0].tab.id;
+                let (monitor, _) =
+                    native_monitor_geometry(target.center()).context("native monitor geometry")?;
+                let mut cursor = pos2(monitor.left() + 30., monitor.top() + 1.);
+                if target.contains(cursor) {
+                    cursor.x = monitor.right() - 30.;
+                }
+                ensure!(
+                    native_snap_target(cursor).is_some(),
+                    "top edge is a snap target"
+                );
+                self.tab_drag = Some(DragSource::TornOff(id));
+                self.advance_tab_pointer(cursor, true, target, scale, ctx)?;
+                ensure!(
+                    self.floating[0].snap_preview,
+                    "top edge preview before release"
+                );
+                self.advance_tab_pointer(cursor, false, target, scale, ctx)?;
+                ensure!(
+                    self.floating[0].pending_maximize.is_some(),
+                    "release queues OS maximize"
+                );
+                *stage = 7;
+            }
+            #[cfg(windows)]
+            7 if self.floating.first().is_some_and(|f| f.maximized) => {
+                self.rejoin(self.floating[0].tab.id, ctx);
                 return Ok(true);
             }
+            #[cfg(not(windows))]
+            6 => return Ok(true),
             _ => {}
         }
         Ok(false)
     }
+}
+
+pub fn verify_dock_visuals() -> Result<()> {
+    let source = Rect::from_min_size(pos2(100., 160.), vec2(220., 50.));
+    let tab = Rect::from_min_size(pos2(230., 4.), vec2(184., 28.));
+    let mid = dock_frame(source, tab, 0.5);
+    ensure!((dock_frame(source, tab, 0.).center() - source.center()).length() < 0.01);
+    ensure!((dock_frame(source, tab, 1.).center() - tab.center()).length() < 0.01);
+    ensure!(
+        mid.center().distance(tab.center()) < source.center().distance(tab.center())
+            && mid.width() > tab.width()
+            && mid.width() < source.width()
+    );
+    let grab = TabGrab::new(
+        tab,
+        tab.left_top() + vec2(tab.width() * 0.73, 9.),
+        tab,
+        1150.,
+    );
+    let exact = grab.in_tab(source);
+    let cursor = pos2(640., 530.);
+    let aligned = follow_position(cursor, tab, 1., 1.25, exact);
+    ensure!(
+        ((aligned.to_vec2() + exact) * 1.25 - cursor.to_vec2()).length() < 0.1,
+        "held point remains under the physical cursor at 125% DPI"
+    );
+    Ok(())
 }

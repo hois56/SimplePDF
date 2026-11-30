@@ -41,7 +41,7 @@ enum Cmd {
     Unlock(PathBuf, String),
     SelectTab(usize),
     DetachTab(usize),
-    DragTab(usize),
+    DragTab(usize, TabGrab),
     ReturnTab,
     SplitTabs(usize, usize),
     EndSplit,
@@ -511,7 +511,7 @@ impl DocumentTab {
             | Cmd::Unlock(..)
             | Cmd::SelectTab(_)
             | Cmd::DetachTab(_)
-            | Cmd::DragTab(_)
+            | Cmd::DragTab(..)
             | Cmd::ReturnTab
             | Cmd::SplitTabs(..)
             | Cmd::EndSplit
@@ -1113,6 +1113,7 @@ include!("properties.rs");
 include!("view.rs");
 include!("tabs.rs");
 include!("floating.rs");
+include!("snap.rs");
 include!("split.rs");
 include!("window_verify.rs");
 include!("keyboard_verify.rs");

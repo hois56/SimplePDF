@@ -219,6 +219,8 @@ pub fn run(dir: &Path) -> Result<()> {
         crate::app::verify_split_scroll()?;
         passed.push("분할 동시 스크롤 전환·양방향·페이지 이동·독립 확대");
         crate::app::verify_window_workspace()?;
+        crate::app::verify_snap_geometry()?;
+        crate::app::verify_dock_visuals()?;
         passed.push("탭 분리·합치기 상태 보존, 문서 분할 렌더·클릭 포커스·탭 교체·닫기");
         passed.push(
             "열 우선 PDF 표: 화면 가로 행 드래그, 역방향, 셀 사이 공백, 복사, 세로 선택 유지",
