@@ -214,6 +214,8 @@ pub fn run(dir: &Path) -> Result<()> {
         crate::app::verify_page_scroll()?;
         passed.push("연속 휠·프레임 내 합산·방향 반전·첫 프레임 즉시 전환·두 페이지·정밀 스크롤·축소 및 DPI별 픽셀 정렬");
         crate::app::verify_controls(&file)?;
+        crate::app::verify_table_row_drag()?;
+        passed.push("열 우선 PDF 표: 화면 가로 행 드래그, 역방향, 셀 사이 공백, 복사, 세로 선택 유지");
         passed.push("기본·2배 확대에서 본문 정방향·역방향 드래그 선택과 복사, 페이지 위치 유지");
         passed.push("화면 맞춤·휠 줌/스크롤·두 페이지·연속 Enter/Shift+Enter 검색 순환·한영 글꼴 검색과 선택·문구별 실행 취소와 다시 실행·책갈피 패널 경계");
         let second = tmp.path().join("여러 쪽.pdf");

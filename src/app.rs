@@ -1104,6 +1104,7 @@ include!("view.rs");
 include!("tabs.rs");
 include!("keyboard_verify.rs");
 include!("blur_verify.rs");
+include!("row_verify.rs");
 pub fn verify_image_modes() -> Result<()> {
     let ctx = egui::Context::default();
     let cc = eframe::CreationContext::_new_kittest(ctx.clone());

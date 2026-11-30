@@ -16,14 +16,33 @@ struct TextSelection {
     // Page and glyph indices in PDF reading order, inclusive of both ends.
     anchor: (usize, usize),
     end: (usize, usize),
+    origin: Option<Pos2>,
+    row_end: Option<Pos2>,
 }
 
 impl TextSelection {
-    fn glyphs(self, page: usize, glyphs: &[Glyph]) -> &[Glyph] {
+    fn new(anchor: (usize, usize), end: (usize, usize), origin: Option<Pos2>) -> Self {
+        Self {
+            anchor,
+            end,
+            origin,
+            row_end: None,
+        }
+    }
+    fn glyphs(self, page: usize, glyphs: &[Glyph]) -> std::borrow::Cow<'_, [Glyph]> {
+        if page == self.anchor.0 {
+            if let (Some(start), Some(end), Some(anchor)) =
+                (self.origin, self.row_end, glyphs.get(self.anchor.1))
+            {
+                if let Some(row) = visual_row(glyphs, anchor.rect, start, end) {
+                    return row;
+                }
+            }
+        }
         let first = self.anchor.min(self.end);
         let last = self.anchor.max(self.end);
         if !(first.0..=last.0).contains(&page) {
-            return &[];
+            return std::borrow::Cow::Borrowed(&[]);
         }
         let from = if page == first.0 { first.1 } else { 0 };
         let to = if page == last.0 {
@@ -31,8 +50,113 @@ impl TextSelection {
         } else {
             glyphs.len()
         };
-        glyphs.get(from..to).unwrap_or_default()
+        std::borrow::Cow::Borrowed(glyphs.get(from..to).unwrap_or_default())
     }
+}
+
+fn on_visual_row(anchor: Rect, candidate: Rect) -> bool {
+    let height = anchor.height();
+    let overlap = anchor.bottom().min(candidate.bottom()) - anchor.top().max(candidate.top());
+    (anchor.center().y - candidate.center().y).abs() <= (height * 0.53).max(1.5)
+        && overlap >= height.min(candidate.height()) * 0.28
+}
+
+fn horizontal_drag(anchor: Rect, start: Pos2, end: Pos2) -> bool {
+    let travel = (end - start).abs();
+    travel.y <= (anchor.height() * 0.65).max(2.5) && travel.x >= travel.y * 1.6
+}
+
+fn visual_row(
+    glyphs: &[Glyph],
+    anchor: Rect,
+    start: Pos2,
+    end: Pos2,
+) -> Option<std::borrow::Cow<'_, [Glyph]>> {
+    use std::borrow::Cow;
+    if !horizontal_drag(anchor, start, end) {
+        return None;
+    }
+    let left = start.x.min(end.x);
+    let right = start.x.max(end.x);
+    let mut row: Vec<_> = glyphs
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            g.rect.is_positive()
+                && !g.ch.is_whitespace()
+                && !g.ch.is_control()
+                && g.rect.right() >= left
+                && g.rect.left() <= right
+                && on_visual_row(anchor, g.rect)
+        })
+        .collect();
+    if row.is_empty() {
+        return None;
+    }
+    // Preserve the original text and spacing for a contiguous, normal PDF line, even in RTL.
+    // Tables can interleave the same visual row with unrelated PDF text objects.
+    let first = row[0].0;
+    let last = row[row.len() - 1].0;
+    if last - first + 1 == row.len()
+        || (glyphs[first..=last]
+            .iter()
+            .filter(|g| !g.ch.is_whitespace() && !g.ch.is_control())
+            .count()
+            == row.len()
+            && !glyphs[first..=last]
+                .iter()
+                .any(|g| matches!(g.ch, '\r' | '\n' | '\u{2028}' | '\u{2029}')))
+    {
+        return Some(Cow::Borrowed(&glyphs[first..=last]));
+    }
+    row.sort_by(|a, b| a.1.rect.center().x.total_cmp(&b.1.rect.center().x));
+    let mut result: Vec<Glyph> = Vec::with_capacity(row.len());
+    let mut prev: Option<(usize, &Glyph)> = None;
+    for (i, g) in row {
+        if let Some((previous, a)) = prev {
+            let gap = g.rect.left() - a.rect.right();
+            let between = if previous < i {
+                &glyphs[previous + 1..i]
+            } else {
+                &[]
+            };
+            let source_space =
+                !between.is_empty() && between.iter().all(|g| g.ch == ' ' || g.ch == '\t');
+            if source_space || gap > (g.rect.height().min(a.rect.height()) * 0.17).max(1.2) {
+                result.push(Glyph {
+                    ch: ' ',
+                    rect: Rect::NOTHING,
+                });
+            }
+        }
+        result.push(g.clone());
+        prev = Some((i, g));
+    }
+    Some(Cow::Owned(result))
+}
+
+fn nearest_row_start(glyphs: &[Glyph], start: Pos2, end: Pos2) -> Option<usize> {
+    let x_min = start.x.min(end.x);
+    let x_max = start.x.max(end.x);
+    glyphs
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            !g.ch.is_whitespace()
+                && !g.ch.is_control()
+                && g.rect.is_positive()
+                && g.rect.right() >= x_min
+                && g.rect.left() <= x_max
+                && start.y >= g.rect.top() - 2.
+                && start.y <= g.rect.bottom() + 2.
+                && horizontal_drag(g.rect, start, end)
+        })
+        .min_by(|(_, a), (_, b)| {
+            a.rect
+                .distance_sq_to_pos(start)
+                .total_cmp(&b.rect.distance_sq_to_pos(start))
+        })
+        .map(|(i, _)| i)
 }
 
 fn nearest_glyph(glyphs: &[Glyph], point: Pos2, starting: bool) -> Option<usize> {
@@ -175,13 +299,13 @@ impl DocumentTab {
             self.find.active = 0;
         }
         if let (Some(a), Some(b)) = (
-            nearest_glyph(&layout.glyphs, job.start, true),
+            nearest_glyph(&layout.glyphs, job.start, true)
+                .or_else(|| nearest_row_start(&layout.glyphs, job.start, job.end)),
             nearest_glyph(&layout.glyphs, job.end, false),
         ) {
-            self.selection = Some(TextSelection {
-                anchor: (job.page, a),
-                end: (job.page, b),
-            });
+            let mut selection = TextSelection::new((job.page, a), (job.page, b), Some(job.start));
+            selection.row_end = Some(job.end);
+            self.selection = Some(selection);
         }
         ctx.request_repaint();
         Ok(())
@@ -505,11 +629,12 @@ impl DocumentTab {
             && key(Key::A)
             && self.canvas_keys(ctx)
         {
-            self.selection = Some(TextSelection {
-                anchor: (0, 0),
+            self.selection = Some(TextSelection::new(
+                (0, 0),
                 // Clamp against each page's glyph count lazily; blank trailing pages are allowed.
-                end: (self.count() - 1, usize::MAX),
-            });
+                (self.count() - 1, usize::MAX),
+                None,
+            ));
             ctx.memory_mut(|mem| mem.request_focus(Id::new("pdf_canvas")));
             return Ok(());
         }
@@ -1033,12 +1158,12 @@ impl DocumentTab {
                 }
                 if bg.drag_started_by(PointerButton::Primary) {
                     let start = ctx.input(|i| i.pointer.press_origin());
-                    self.selection =
-                        self.selection_endpoint(&page_rects, start, true)?
-                            .map(|anchor| TextSelection {
-                                anchor,
-                                end: anchor,
-                            });
+                    let anchor = self.selection_endpoint(&page_rects, start, true)?;
+                    self.selection = anchor.and_then(|anchor| {
+                        let page = page_rects.iter().find(|v| v.number == anchor.0)?;
+                        let origin = ((start? - page.rect.min) / page_scale).to_pos2();
+                        Some(TextSelection::new(anchor, anchor, Some(origin)))
+                    });
                     if self.selection.is_some() {
                         self.ocr = None;
                         bg.request_focus();
@@ -1064,6 +1189,33 @@ impl DocumentTab {
                         }
                     }
                 }
+                if self.selection.is_none()
+                    && self.ocr.is_none()
+                    && (bg.dragged_by(PointerButton::Primary)
+                        || bg.drag_stopped_by(PointerButton::Primary))
+                {
+                    if let Some((start, v)) =
+                        ctx.input(|i| i.pointer.press_origin()).and_then(|pos| {
+                            page_rects
+                                .iter()
+                                .find(|v| v.rect.intersect(viewport).contains(pos))
+                                .map(|v| (pos, v))
+                        })
+                    {
+                        if let Some(end) = drag_end(v.number) {
+                            let start = ((start - v.rect.min) / page_scale).to_pos2();
+                            self.ensure_layout(v.number)?;
+                            if let Some(i) =
+                                nearest_row_start(&self.layouts[&v.number].glyphs, start, end)
+                            {
+                                let anchor = (v.number, i);
+                                self.selection =
+                                    Some(TextSelection::new(anchor, anchor, Some(start)));
+                                bg.request_focus();
+                            }
+                        }
+                    }
+                }
                 if self.selection.is_some()
                     && (bg.dragged_by(PointerButton::Primary)
                         || bg.drag_stopped_by(PointerButton::Primary))
@@ -1071,7 +1223,19 @@ impl DocumentTab {
                     let end =
                         self.selection_endpoint(&page_rects, bg.interact_pointer_pos(), false)?;
                     if let (Some(selection), Some(end)) = (&mut self.selection, end) {
+                        let pointer = bg.interact_pointer_pos();
                         selection.end = end;
+                        selection.row_end = pointer
+                            .and_then(|p| {
+                                let v =
+                                    page_rects.iter().find(|v| v.number == selection.anchor.0)?;
+                                // Moving to a different page in a spread is a regular text range.
+                                if end.0 != v.number {
+                                    return None;
+                                }
+                                Some(((p - v.rect.min) / page_scale).to_pos2())
+                            })
+                            .filter(|_| end.0 == selection.anchor.0);
                     }
                 }
                 if let Some(job) = &mut self.ocr {
@@ -1307,7 +1471,7 @@ impl DocumentTab {
                 }
             }
             if let (Some(selection), Some(layout)) = (self.selection, self.layouts.get(&i)) {
-                for band in selection_bands(selection.glyphs(i, &layout.glyphs)) {
+                for band in selection_bands(&selection.glyphs(i, &layout.glyphs)) {
                     let mark = Rect::from_min_max(
                         r.min + band.min.to_vec2() * page_scale,
                         r.min + band.max.to_vec2() * page_scale,

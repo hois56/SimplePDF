@@ -1,13 +1,13 @@
 [package]
 name = "simplepdf"
-version = "1.0.8"
+version = "1.0.9"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 build = "build.rs"
 
 [package.metadata.winresource]
-FileVersion = "1.0.8"
-ProductVersion = "1.0.8"
+FileVersion = "1.0.9"
+ProductVersion = "1.0.9"
 
 [[bin]]
 name = "SimplePDF"
