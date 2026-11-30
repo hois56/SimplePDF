@@ -50,7 +50,8 @@ fn run() -> Result<()> {
         }
         return result;
     }
-    let smoke = args.first().is_some_and(|s| s == "--ui-check");
+    let workspace_smoke = args.first().is_some_and(|s| s == "--ui-workspace-check");
+    let smoke = workspace_smoke || args.first().is_some_and(|s| s == "--ui-check");
     let (inbox, paths) = if smoke {
         let paths = args
             .get(1)
@@ -92,9 +93,8 @@ fn run() -> Result<()> {
                 app.inbox = Some(inbox);
             }
             Ok(match shot {
-                Some(output) => {
-                    Box::new(verify::WindowCheck::new(app, output)) as Box<dyn eframe::App>
-                }
+                Some(output) => Box::new(verify::WindowCheck::new(app, output, workspace_smoke))
+                    as Box<dyn eframe::App>,
                 None => Box::new(app),
             })
         }),
@@ -105,7 +105,7 @@ fn main() {
     if let Err(e) = run() {
         if std::env::args_os()
             .nth(1)
-            .is_some_and(|a| a == "--convert" || a == "--self-test")
+            .is_some_and(|a| a == "--convert" || a == "--self-test" || a == "--ui-workspace-check")
         {
             eprintln!("{e:#}");
         } else {

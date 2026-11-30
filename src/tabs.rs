@@ -1,6 +1,9 @@
 struct TabLabel {
     title: String,
     detail: String,
+    movable: bool,
+    detached: bool,
+    split: bool,
 }
 
 fn drag_window(ctx: &egui::Context, response: &Response) {
@@ -8,12 +11,13 @@ fn drag_window(ctx: &egui::Context, response: &Response) {
         ctx.send_viewport_cmd(ViewportCommand::Maximized(
             !ctx.input(|i| i.viewport().maximized.unwrap_or(false)),
         ));
-    } else if response.drag_started() {
+    } else if response.drag_started_by(PointerButton::Primary) {
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
 }
 
 fn tab_strip(ui: &mut Ui, area: Rect, labels: &[TabLabel], active: usize) -> Option<Cmd> {
+    register_tab_strip(ui.ctx(), area);
     let mut action = None;
     let overflow = area.width() < labels.len() as f32 * 96.;
     let list_width = if overflow { 28. } else { 0. };
@@ -47,7 +51,45 @@ fn tab_strip(ui: &mut Ui, area: Rect, labels: &[TabLabel], active: usize) -> Opt
         if tab.middle_clicked() || cross.clicked() {
             action = Some(Cmd::CloseTab(n));
         }
-        drag_window(ui.ctx(), &tab);
+        if label.movable && tab.drag_started_by(PointerButton::Primary) {
+            action = Some(Cmd::DragTab(n));
+        }
+        if tab.dragged_by(PointerButton::Primary) {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        }
+        tab.context_menu(|ui| {
+            if label.movable {
+                if label.detached {
+                    if ui.button("기본 창의 탭으로 합치기").clicked() {
+                        action = Some(Cmd::ReturnTab);
+                        ui.close_menu();
+                    }
+                } else {
+                    if ui.button("새 창으로 분리").clicked() {
+                        action = Some(Cmd::DetachTab(n));
+                        ui.close_menu();
+                    }
+                    if labels.len() > 1 {
+                        ui.menu_button("다른 탭과 나란히 보기", |ui| {
+                            for (i, other) in labels
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, other)| *i != n && other.movable)
+                            {
+                                if ui.button(&other.title).clicked() {
+                                    action = Some(Cmd::SplitTabs(n, i));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                    if label.split && ui.button("분할 보기 해제").clicked() {
+                        action = Some(Cmd::EndSplit);
+                        ui.close_menu();
+                    }
+                }
+            }
+        });
         let paint = ui.painter().with_clip_rect(rect.intersect(area));
         if n == active || tab.hovered() || cross.hovered() {
             paint.rect_filled(
@@ -134,6 +176,10 @@ pub struct App {
     pending: VecDeque<PathBuf>,
     full: bool,
     closing: bool,
+    floating: Vec<FloatingTab>,
+    tab_drag: Option<DragSource>,
+    split: Option<[u64; 2]>,
+    split_ratio: f32,
     pub(crate) inbox: Option<crate::instance::Inbox>,
 }
 
@@ -166,6 +212,10 @@ impl App {
             pending: paths.into(),
             full: false,
             closing: false,
+            floating: vec![],
+            tab_drag: None,
+            split: None,
+            split_ratio: 0.5,
             inbox: None,
         }
     }
@@ -175,8 +225,20 @@ impl App {
             return;
         }
         // Hidden tabs retain document/edit/search state but release their GPU pages.
+        let previous = self.tabs[self.active].id;
+        let next = self.tabs[index].id;
+        if let Some(pair) = &mut self.split {
+            if !pair.contains(&next) {
+                if let Some(slot) = pair.iter_mut().find(|item| **item == previous) {
+                    *slot = next;
+                }
+            }
+        }
+        let still_visible = self.split.is_some_and(|pair| pair.contains(&previous));
         let old = &mut self.tabs[self.active];
-        old.surfaces.clear();
+        if !still_visible {
+            old.surfaces.clear();
+        }
         old.drag = None;
         ctx.memory_mut(|m| {
             if let Some(id) = m.focused() {
@@ -205,6 +267,17 @@ impl App {
     fn open_path(&mut self, path: PathBuf, password: &str, ctx: &egui::Context) -> Result<()> {
         let path = std::path::absolute(path)?;
         let canonical = path.canonicalize()?;
+        if let Some(floating) = self.floating.iter().find(|f| {
+            f.tab
+                .doc
+                .as_ref()
+                .and_then(|s| s.path.as_ref())
+                .is_some_and(|p| p == &path || p.canonicalize().ok().as_ref() == Some(&canonical))
+        }) {
+            ctx.send_viewport_cmd_to(floating.viewport(), ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(floating.viewport(), ViewportCommand::Focus);
+            return Ok(());
+        }
         if let Some(i) = self.tabs.iter().position(|t| {
             t.doc
                 .as_ref()
@@ -239,6 +312,8 @@ impl App {
         if !self.tabs[index].leave()? {
             return Ok(());
         }
+        let closed = self.tabs[index].id;
+        let sibling = self.remove_from_split(closed);
         if self.tabs.len() == 1 {
             let tab = &mut self.tabs[0];
             let mut empty = DocumentTab::new(self.next_id, tab.base_fonts.clone());
@@ -248,7 +323,9 @@ impl App {
         } else {
             if self.active == index {
                 self.select(
-                    if index + 1 < self.tabs.len() {
+                    if let Some(sibling) = sibling {
+                        sibling
+                    } else if index + 1 < self.tabs.len() {
                         index + 1
                     } else {
                         index - 1
@@ -300,6 +377,17 @@ impl App {
             ),
             Cmd::Unlock(path, pass) => self.open_path(path, &pass, ctx)?,
             Cmd::SelectTab(i) => self.select(i, ctx),
+            Cmd::DetachTab(i) => self.detach(i, None, ctx)?,
+            Cmd::DragTab(i) => {
+                if let Some(tab) = self.tabs.get(i).filter(|tab| tab.doc.is_some()) {
+                    if native_strip(ctx).is_some() {
+                        self.tab_drag = Some(DragSource::Main(tab.id));
+                    }
+                }
+            }
+            Cmd::ReturnTab => {}
+            Cmd::SplitTabs(left, right) => self.start_split(left, right, ctx)?,
+            Cmd::EndSplit => self.split = None,
             Cmd::CloseTab(i) => self.close_tab(i, ctx)?,
             Cmd::CloseCurrent => self.close_tab(self.active, ctx)?,
             other => self.tabs[self.active].execute(other)?,
@@ -324,8 +412,17 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
             match self.exit_window(ctx) {
                 Ok(true) => {
-                    self.closing = true;
-                    return;
+                    if let Some(floating) = self.floating.first() {
+                        let id = floating.tab.id;
+                        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                        self.split = None;
+                        self.tabs.clear();
+                        self.active = 0;
+                        self.rejoin(id, ctx);
+                    } else {
+                        self.closing = true;
+                        return;
+                    }
                 }
                 Ok(false) => ctx.send_viewport_cmd(ViewportCommand::CancelClose),
                 Err(e) => {
@@ -372,25 +469,30 @@ impl eframe::App for App {
                 }
             }
         }
-        let titles = if self.tabs.len() > 1 {
-            self.tabs
-                .iter()
-                .map(|t| {
-                    let title = t.title();
-                    let detail = t
-                        .doc
-                        .as_ref()
-                        .and_then(|s| s.path.as_ref())
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| title.clone());
-                    TabLabel { title, detail }
-                })
-                .collect()
+        let root_strip_id = strip_id(ctx.viewport_id());
+        ctx.data_mut(|d| d.remove::<(Rect, f32)>(root_strip_id));
+        let titles: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|tab| TabLabel::from_tab(tab, false, self.split.is_some()))
+            .collect();
+        let drawn = self.active;
+        let pane_clicked = if let Some((other, left)) = self.split_panes() {
+            draw_split(
+                ctx,
+                &mut self.tabs,
+                drawn,
+                other,
+                left,
+                &titles,
+                &mut self.full,
+                &mut self.split_ratio,
+            )
         } else {
-            vec![]
+            self.tabs[drawn].draw(ctx, &titles, drawn, &mut self.full);
+            None
         };
-        let tab = &mut self.tabs[self.active];
-        tab.draw(ctx, &titles, self.active, &mut self.full);
+        let tab = &mut self.tabs[drawn];
         let command = tab.cmd.take();
         if tab.prompt.is_none() && tab.error.is_empty() {
             if let Some(cmd) = command {
@@ -400,6 +502,14 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+        if let Some(index) = pane_clicked {
+            if self.split_panes().is_some() && index < self.tabs.len() && index != self.active {
+                self.select(index, ctx);
+                ctx.memory_mut(|m| m.request_focus(self.tabs[index].canvas_id()));
+            }
+        }
+        self.draw_floating(ctx);
+        self.finish_tab_drag(ctx);
         ctx.send_viewport_cmd(ViewportCommand::Title(self.tabs[self.active].title()));
     }
 }

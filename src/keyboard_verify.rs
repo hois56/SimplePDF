@@ -76,12 +76,12 @@ pub fn verify_keyboard_navigation() -> Result<()> {
         &[(Key::PageDown, n), (Key::PageDown, n), (Key::PageUp, n)],
     );
     ensure!(app.tabs[0].page == 1, "한 프레임에 겹친 키 입력 순서");
-    ctx.memory_mut(|m| m.request_focus(Id::new("pdf_canvas")));
+    ctx.memory_mut(|m| m.request_focus(app.tabs[0].canvas_id()));
     send(&mut app, &[]);
     send(&mut app, &[(Key::ArrowRight, n)]);
     send(&mut app, &[(Key::ArrowRight, n)]);
     ensure!(
-        app.tabs[0].page == 3 && ctx.memory(|m| m.has_focus(Id::new("pdf_canvas"))),
+        app.tabs[0].page == 3 && ctx.memory(|m| m.has_focus(app.tabs[0].canvas_id())),
         "본문 포커스에서 방향키 연속 사용"
     );
     send(&mut app, &[(Key::Num2, c)]);
