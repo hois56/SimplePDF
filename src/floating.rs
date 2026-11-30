@@ -3,6 +3,7 @@ struct FloatingTab {
     tab: DocumentTab,
     full: bool,
     initial_position: Option<Pos2>,
+    last_follow_position: Option<Pos2>,
 }
 
 impl FloatingTab {
@@ -34,6 +35,7 @@ impl TabLabel {
 enum DragSource {
     Main(u64),
     Floating(u64),
+    TornOff(u64),
 }
 
 fn strip_id(view: ViewportId) -> Id {
@@ -90,6 +92,15 @@ fn native_drag_cursor() -> Option<(Pos2, bool)> {
 #[cfg(not(windows))]
 fn native_drag_cursor() -> Option<(Pos2, bool)> {
     None
+}
+
+fn follow_position(cursor: Pos2, drop_strip: Rect, root_scale: f32, window_scale: f32) -> Pos2 {
+    let mut pos = (cursor.to_vec2() / window_scale).to_pos2() - vec2(170., 16.);
+    if drop_strip.expand(9. * root_scale).contains(cursor) {
+        // Keep the primary tab strip visible as a drop target beneath the pointer.
+        pos.y = (drop_strip.bottom() + 8. * root_scale) / window_scale;
+    }
+    pos
 }
 
 impl App {
@@ -161,6 +172,7 @@ impl App {
             tab,
             full: false,
             initial_position: position,
+            last_follow_position: position,
         };
         let view = float.viewport();
         self.floating.push(float);
@@ -221,6 +233,14 @@ impl App {
                     return;
                 }
                 entry.tab.poll_job(view_ctx);
+                let dragging_here = matches!(self.tab_drag, Some(DragSource::Floating(tab) | DragSource::TornOff(tab)) if tab == id);
+                if dragging_here && view_ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                    if self.tab_drag.take() == Some(DragSource::TornOff(id)) {
+                        requested = Some(Cmd::ReturnTab);
+                    }
+                    ctx.request_repaint();
+                    return;
+                }
                 if view_ctx.input(|i| i.viewport().close_requested()) {
                     view_ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                     requested = Some(Cmd::CloseCurrent);
@@ -264,8 +284,10 @@ impl App {
                         Ok(())
                     }
                     Cmd::DragTab(_) => {
-                        if native_strip_visible {
+                        if native_strip_visible && self.tab_drag.is_none() {
                             self.tab_drag = Some(DragSource::Floating(id));
+                            entry.last_follow_position = None;
+                            ctx.request_repaint();
                         }
                         Ok(())
                     }
@@ -300,24 +322,74 @@ impl App {
         if self.tab_drag.is_none() {
             return;
         }
+        // The new native viewport can take focus during the drag.
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.tab_drag = None;
+            if let Some(DragSource::TornOff(id)) = self.tab_drag.take() {
+                self.rejoin(id, ctx);
+            }
             return;
         }
         let Some((physical, held)) = native_drag_cursor() else {
             self.tab_drag = None;
             return;
         };
-        if held {
-            ctx.request_repaint_after(Duration::from_millis(16));
-            return;
-        }
-        let source = self.tab_drag.take().unwrap();
         if let Some((target, scale)) = native_strip(ctx) {
-            if let Err(e) = self.drop_tab(source, physical, target, scale, ctx) {
+            if let Err(e) = self.advance_tab_pointer(physical, held, target, scale, ctx) {
+                self.tab_drag = None;
                 self.tabs[self.active].error = e.to_string();
             }
+        } else if held {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else {
+            self.tab_drag = None;
         }
+    }
+
+    fn advance_tab_pointer(
+        &mut self,
+        cursor: Pos2,
+        held: bool,
+        target: Rect,
+        scale: f32,
+        ctx: &egui::Context,
+    ) -> Result<()> {
+        let Some(source) = self.tab_drag else {
+            return Ok(());
+        };
+        if !held {
+            self.tab_drag = None;
+            return self.drop_tab(source, cursor, target, scale, ctx);
+        }
+        if let DragSource::Main(id) = source {
+            if !target.expand2(vec2(10., 7.) * scale).contains(cursor) {
+                if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
+                    self.detach(
+                        index,
+                        Some(follow_position(cursor, target, scale, scale)),
+                        ctx,
+                    )?;
+                    self.tab_drag = Some(DragSource::TornOff(id));
+                }
+            }
+        } else if let DragSource::Floating(id) | DragSource::TornOff(id) = source {
+            if let Some(entry) = self.floating.iter_mut().find(|f| f.tab.id == id) {
+                let view = entry.viewport();
+                let key = strip_id(view);
+                let child_scale = ctx
+                    .data(|d| d.get_temp::<(Rect, f32)>(key))
+                    .map_or(scale, |(_, px)| px);
+                let pos = follow_position(cursor, target, scale, child_scale);
+                if entry
+                    .last_follow_position
+                    .is_none_or(|old| old.distance_sq(pos) > 0.2)
+                {
+                    entry.last_follow_position = Some(pos);
+                    ctx.send_viewport_cmd_to(view, ViewportCommand::OuterPosition(pos));
+                }
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(16));
+        Ok(())
     }
 
     fn drop_tab(
@@ -329,14 +401,16 @@ impl App {
         ctx: &egui::Context,
     ) -> Result<()> {
         match source {
-            DragSource::Floating(id) if target.expand(9. * scale).contains(screen) => {
+            DragSource::Floating(id) | DragSource::TornOff(id)
+                if target.expand(9. * scale).contains(screen) =>
+            {
                 self.rejoin(id, ctx)
             }
-            DragSource::Main(id) if !target.expand2(vec2(14., 20.) * scale).contains(screen) => {
+            DragSource::Main(id) if !target.expand2(vec2(10., 7.) * scale).contains(screen) => {
                 if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
                     // Use the platform's default placement when coordinates are not available.
                     // The hint is in monitor-scaled points, independent of document page zoom.
-                    let location = (screen.to_vec2() / scale - vec2(170., 16.)).to_pos2();
+                    let location = follow_position(screen, target, scale, scale);
                     self.detach(index, Some(location), ctx)?;
                 }
             }

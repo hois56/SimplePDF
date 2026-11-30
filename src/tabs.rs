@@ -180,6 +180,7 @@ pub struct App {
     tab_drag: Option<DragSource>,
     split: Option<[u64; 2]>,
     split_ratio: f32,
+    split_sync_scroll: bool,
     pub(crate) inbox: Option<crate::instance::Inbox>,
 }
 
@@ -216,6 +217,7 @@ impl App {
             tab_drag: None,
             split: None,
             split_ratio: 0.5,
+            split_sync_scroll: false,
             inbox: None,
         }
     }
@@ -380,7 +382,7 @@ impl App {
             Cmd::DetachTab(i) => self.detach(i, None, ctx)?,
             Cmd::DragTab(i) => {
                 if let Some(tab) = self.tabs.get(i).filter(|tab| tab.doc.is_some()) {
-                    if native_strip(ctx).is_some() {
+                    if self.tab_drag.is_none() && native_strip(ctx).is_some() {
                         self.tab_drag = Some(DragSource::Main(tab.id));
                     }
                 }
@@ -487,6 +489,7 @@ impl eframe::App for App {
                 &titles,
                 &mut self.full,
                 &mut self.split_ratio,
+                &mut self.split_sync_scroll,
             )
         } else {
             self.tabs[drawn].draw(ctx, &titles, drawn, &mut self.full);
@@ -508,8 +511,8 @@ impl eframe::App for App {
                 ctx.memory_mut(|m| m.request_focus(self.tabs[index].canvas_id()));
             }
         }
-        self.draw_floating(ctx);
         self.finish_tab_drag(ctx);
+        self.draw_floating(ctx);
         ctx.send_viewport_cmd(ViewportCommand::Title(self.tabs[self.active].title()));
     }
 }

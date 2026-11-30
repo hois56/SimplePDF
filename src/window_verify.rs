@@ -122,6 +122,7 @@ impl App {
         match *stage {
             0 if self.tabs.len() >= 2 => {
                 self.start_split(0, 1, ctx)?;
+                self.split_sync_scroll = true;
                 *stage = 1;
             }
             1 if self.tabs[0].view.right() < self.tabs[1].view.left()
@@ -131,7 +132,16 @@ impl App {
                 *stage = 2;
             }
             2 if captured => {
-                self.detach(1, None, ctx)?;
+                let id = self.tabs[1].id;
+                let (target, scale) = native_strip(ctx).context("root window tab strip")?;
+                let pointer = target.center() + vec2(-70., 135.) * scale;
+                self.tab_drag = Some(DragSource::Main(id));
+                self.advance_tab_pointer(pointer, true, target, scale, ctx)?;
+                ensure!(
+                    self.tab_drag.take() == Some(DragSource::TornOff(id))
+                        && self.floating.len() == 1,
+                    "floating viewport must be created before mouse release"
+                );
                 *stage = 3;
             }
             3 => {
@@ -141,20 +151,46 @@ impl App {
                     .context("detached native viewport state")?;
                 let key = strip_id(f.viewport());
                 let area = ctx.data(|d| d.get_temp::<(Rect, f32)>(key));
-                if area.is_some_and(|(r, _)| r.is_positive()) {
+                if let Some((r, _)) = area.filter(|(r, _)| r.is_positive()) {
+                    let marker = Id::new("initial_workspace_smoke_child");
+                    ctx.data_mut(|d| d.insert_temp(marker, r.min));
                     let id = f.tab.id;
                     let (target, scale) = native_strip(ctx).context("root window tab strip")?;
-                    self.drop_tab(
-                        DragSource::Floating(id),
-                        target.center(),
+                    self.tab_drag = Some(DragSource::TornOff(id));
+                    self.advance_tab_pointer(
+                        target.center() + vec2(30., 205.) * scale,
+                        true,
                         target,
                         scale,
                         ctx,
                     )?;
+                    ensure!(
+                        self.tab_drag.take() == Some(DragSource::TornOff(id)),
+                        "moving a live detached window still holds the tab"
+                    );
                     *stage = 4;
                 }
             }
             4 => {
+                let f = self
+                    .floating
+                    .first()
+                    .context("moving native viewport state")?;
+                let key = strip_id(f.viewport());
+                let area = ctx.data(|d| d.get_temp::<(Rect, f32)>(key));
+                let marker = Id::new("initial_workspace_smoke_child");
+                let before = ctx
+                    .data(|d| d.get_temp::<Pos2>(marker))
+                    .context("initial native viewport location")?;
+                if area.is_some_and(|(r, _)| r.min.distance(before) > 30.) {
+                    let id = f.tab.id;
+                    let (target, scale) = native_strip(ctx).context("root window tab strip")?;
+                    self.tab_drag = Some(DragSource::TornOff(id));
+                    self.advance_tab_pointer(target.center(), false, target, scale, ctx)?;
+                    *stage = 5;
+                }
+            }
+            5 => {
                 ensure!(
                     self.floating.is_empty() && self.tabs.len() == 2,
                     "native document rejoin"

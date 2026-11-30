@@ -216,6 +216,8 @@ pub fn run(dir: &Path) -> Result<()> {
         crate::app::verify_controls(&file)?;
         crate::app::verify_table_row_drag()?;
         crate::app::verify_split_layout()?;
+        crate::app::verify_split_scroll()?;
+        passed.push("분할 동시 스크롤 전환·양방향·페이지 이동·독립 확대");
         crate::app::verify_window_workspace()?;
         passed.push("탭 분리·합치기 상태 보존, 문서 분할 렌더·클릭 포커스·탭 교체·닫기");
         passed.push(

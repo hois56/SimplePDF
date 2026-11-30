@@ -23,6 +23,7 @@ fn draw_split(
     titles: &[TabLabel],
     full: &mut bool,
     ratio: &mut f32,
+    sync_scroll: &mut bool,
 ) -> Option<usize> {
     if current >= tabs.len() {
         return None;
@@ -39,6 +40,33 @@ fn draw_split(
         (current, other)
     } else {
         (other, current)
+    };
+    let reading_key = *sync_scroll
+        && ctx.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Key {
+                        pressed: true,
+                        key: Key::PageUp
+                            | Key::PageDown
+                            | Key::Home
+                            | Key::End
+                            | Key::Space
+                            | Key::ArrowUp
+                            | Key::ArrowDown
+                            | Key::ArrowLeft
+                            | Key::ArrowRight,
+                        ..
+                    }
+                )
+            })
+        });
+    let before_key = if reading_key {
+        let view = tabs[current].view;
+        tabs[current].split_position(view).ok()
+    } else {
+        None
     };
     if let Err(err) = tabs[current].shortcuts(ctx, full) {
         tabs[current].error = err.to_string();
@@ -58,7 +86,19 @@ fn draw_split(
     CentralPanel::default()
         .frame(Frame::NONE.fill(Color32::from_gray(231)))
         .show(ctx, |ui| {
-            let area = ui.max_rect();
+            let changed = ui.horizontal(|ui| {
+                ui.label(RichText::new("분할 보기").color(Color32::from_gray(94)));
+                ui.separator();
+                ui.add_enabled(!modal, Checkbox::new(sync_scroll, "동시 스크롤"))
+                    .on_hover_text("두 문서의 현재 위치를 유지하고, 이후 스크롤과 페이지 이동을 다른 쪽에도 적용합니다.")
+                    .changed()
+            }).inner;
+            // Mouse toggling should not require clicking the PDF again for Page Down.
+            // Keyboard-activated toggles retain their focus for accessibility.
+            if changed && ctx.input(|i| i.pointer.button_released(PointerButton::Primary)) {
+                ctx.memory_mut(|m| m.request_focus(tabs[current].canvas_id()));
+            }
+            let area = ui.available_rect_before_wrap();
             if !area.is_positive() {
                 return;
             }
@@ -108,7 +148,27 @@ fn draw_split(
             ui.painter()
                 .rect_filled(handle, 0., Color32::from_gray(level));
 
-            for (index, inner) in [(left, left_rect), (right, right_rect)] {
+            let vertical_wheel = !modal && *sync_scroll && !changed && ctx.input(|i| {
+                i.events.iter().any(|event| matches!(event, Event::MouseWheel {delta, modifiers, ..}
+                    if delta.y.abs() > f32::EPSILON && !modifiers.ctrl && !modifiers.command))
+            });
+            let wheel_source = vertical_wheel.then(|| ctx.pointer_hover_pos()).flatten()
+                .and_then(|pos| if left_rect.contains(pos) { Some(left) }
+                    else if right_rect.contains(pos) { Some(right) } else { None });
+            let mut follow = if !modal && *sync_scroll && !changed {
+                if let Some(index) = wheel_source {
+                    let view = if index == left { left_rect } else { right_rect };
+                    let before = if index == current { before_key } else { None };
+                    before.or_else(||tabs[index].split_position(view).ok()).map(|p| (index,p))
+                } else {
+                    before_key.map(|p|(current,p))
+                }
+            } else { None };
+            let mut order = [(left, left_rect), (right, right_rect)];
+            // Draw the reader side first so the follower is already at the new position
+            // when its own canvas first paints in this same frame.
+            if follow.is_some_and(|(index, _)| index == right) { order.swap(0,1); }
+            for (index, inner) in order {
                 if !inner.is_positive() {
                     continue;
                 }
@@ -121,6 +181,17 @@ fn draw_split(
                 child.set_clip_rect(clip);
                 if let Err(err) = tabs[index].canvas_with_overlay(&mut child, index == active) {
                     tabs[index].error = err.to_string();
+                }
+                if follow.is_some_and(|(source, _)| source == index) {
+                    let (_, before) = follow.take().unwrap();
+                    if tabs[index].error.is_empty() {
+                        if let Ok(after) = tabs[index].split_position(inner) {
+                            let (follower, view) = if index == left { (right, right_rect) } else { (left, left_rect) };
+                            if let Err(err) = tabs[follower].follow_split_scroll(view, before, after) {
+                                tabs[follower].error = err.to_string();
+                            }
+                        }
+                    }
                 }
                 let color = if index == active {
                     Color32::from_rgb(55, 98, 153)
@@ -183,3 +254,5 @@ pub fn verify_split_layout() -> Result<()> {
     }
     Ok(())
 }
+
+include!("split_scroll.rs");
