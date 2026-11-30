@@ -1,4 +1,4 @@
-#ifndef PayloadDir
+﻿#ifndef PayloadDir
   #error PayloadDir is required
 #endif
 #ifndef ProjectDir

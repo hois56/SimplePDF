@@ -1,4 +1,4 @@
-SimplePDF 1.0.7
+﻿SimplePDF 1.0.7
 
 실행: release_rust\SimplePDF\SimplePDF.exe
 Python이나 Adobe Acrobat을 설치하거나 로그인할 필요가 없습니다.
