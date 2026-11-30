@@ -316,6 +316,9 @@ impl DocumentTab {
         if !self.doc.as_ref().is_some_and(Session::dirty) {
             return Ok(true);
         }
+        // Headless verification must never wait for a native Save prompt.
+        ensure!(std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--self-test")),
+                "검증 중 예기치 않은 저장 확인: {}", self.title());
         use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
         match MessageDialog::new()
             .set_title("SimplePDF")
@@ -736,7 +739,7 @@ impl DocumentTab {
     fn menu(&mut self, ui: &mut Ui) {
         for (name, cmd) in [
             ("열기   Ctrl+O", Cmd::Open),
-            ("새 PDF", Cmd::New),
+            ("새 PDF   Ctrl+N", Cmd::New),
             ("탭 닫기   Ctrl+W", Cmd::CloseCurrent),
             ("다른 이름으로 저장   Ctrl+S", Cmd::Save),
             ("실행 취소   Ctrl+Z", Cmd::Undo),
@@ -877,7 +880,7 @@ impl DocumentTab {
                             }
                             self.menu_item(ui, "너비 맞춤", Cmd::Width)
                         });
-                        if icon(ui, "next", "다음 페이지", false).clicked() {
+                        if icon(ui, "next", "다음 페이지 · Page Down", false).clicked() {
                             if let Err(e) = self.step(1) {
                                 self.error = e.to_string()
                             }
@@ -888,6 +891,13 @@ impl DocumentTab {
                                 .id(Id::new(("page_entry", self.id)))
                                 .desired_width(30.),
                         );
+                        if entry.gained_focus() {
+                            let mut state = TextEdit::load_state(ctx, entry.id).unwrap_or_default();
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0), egui::text::CCursor::new(self.page_text.chars().count())
+                            )));
+                            state.store(ctx, entry.id);
+                        }
                         if entry.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             if let Ok(n) = self.page_text.parse::<usize>() {
                                 if let Err(e) = self.go(n.saturating_sub(1)) {
@@ -895,7 +905,7 @@ impl DocumentTab {
                                 }
                             }
                         }
-                        if icon(ui, "prev", "이전 페이지", false).clicked() {
+                        if icon(ui, "prev", "이전 페이지 · Page Up", false).clicked() {
                             if let Err(e) = self.step(-1) {
                                 self.error = e.to_string()
                             }
@@ -1034,6 +1044,7 @@ impl DocumentTab {
 include!("properties.rs");
 include!("view.rs");
 include!("tabs.rs");
+include!("keyboard_verify.rs");
 pub fn verify_image_modes() -> Result<()> {
     let ctx = egui::Context::default();
     let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -1324,6 +1335,12 @@ pub fn verify_controls(path: &Path) -> Result<()> {
             .collect();
         tick(app, events, modifiers, frame);
     };
+    press(&mut app, Key::A, Modifiers::COMMAND, &mut frame);
+    ensure!(app.tabs[0].selection.is_some(), "보기에서 Ctrl+A 문서 텍스트 선택");
+    let all = tick(&mut app, vec![Event::Copy], Modifiers::CTRL, &mut frame);
+    ensure!(all.platform_output.commands.iter().any(|cmd| matches!(cmd,
+        egui::OutputCommand::CopyText(text) if text.contains("SimplePDF"))), "선택한 PDF 본문 복사");
+    press(&mut app, Key::Escape, Modifiers::NONE, &mut frame);
     press(&mut app, Key::Num2, Modifiers::COMMAND, &mut frame);
     ensure!(app.tabs[0].spread, "두 페이지 전환");
     press(&mut app, Key::F, Modifiers::COMMAND, &mut frame);
@@ -1410,6 +1427,10 @@ pub fn verify_controls(path: &Path) -> Result<()> {
         }
     };
     click(&mut app, pt, &mut frame);
+    let editing_page = app.tabs[0].page;
+    press(&mut app, Key::PageDown, Modifiers::NONE, &mut frame);
+    press(&mut app, Key::End, Modifiers::NONE, &mut frame);
+    ensure!(app.tabs[0].page == editing_page, "문구 수정 중 페이지 이동 방지");
     ensure!(
         app.tabs[0]
             .edit

@@ -204,6 +204,8 @@ pub fn run(dir: &Path) -> Result<()> {
         passed.push(
             "회전·클리핑·겹침·공유 이미지 개별 교체·원본 해상도 PNG 내보내기·투명도·저장·실행 취소",
         );
+        crate::app::verify_keyboard_navigation()?;
+        passed.push("키보드: 단일/두 페이지 이동·처음/끝·방향키·한 화면 스크롤·확대/축소·연속/혼합 입력·검색과 페이지 입력·IME·대화상자 보호·새 문서와 탭 닫기");
         crate::app::verify_page_scroll()?;
         passed.push("연속 휠·프레임 내 합산·방향 반전·첫 프레임 즉시 전환·두 페이지·정밀 스크롤·축소 및 DPI별 픽셀 정렬");
         crate::app::verify_controls(&file)?;

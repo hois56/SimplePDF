@@ -27,7 +27,7 @@ impl TextSelection {
         }
         let from = if page == first.0 { first.1 } else { 0 };
         let to = if page == last.0 {
-            last.1 + 1
+            last.1.saturating_add(1).min(glyphs.len())
         } else {
             glyphs.len()
         };
@@ -254,9 +254,135 @@ impl DocumentTab {
         }
         Ok(())
     }
+    /// Keyboard navigation belongs to the page, never an editor, menu or tab-focused control.
+    fn canvas_keys(&self, ctx: &egui::Context) -> bool {
+        self.doc.is_some()
+            && self.edit.is_none()
+            && self.job.is_none()
+            && self.prompt.is_none()
+            && self.error.is_empty()
+            && !self.font_picker
+            && ctx.memory(|m| {
+                !m.any_popup_open() && m.focused().is_none_or(|id| id == Id::new("pdf_canvas"))
+            })
+    }
+
+    fn document_keys(&mut self, ctx: &egui::Context) -> Result<()> {
+        if !self.canvas_keys(ctx) {
+            return Ok(());
+        }
+        // Classify each press by its own modifiers, not the last state of the frame:
+        // rapid repeats or down/up direction changes may be delivered in a single frame.
+        let events = ctx.input_mut(|i| {
+            let mut actions = Vec::new();
+            i.events.retain(|e| {
+                if let Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers: m,
+                    ..
+                } = e
+                {
+                    let command = m.command || m.ctrl;
+                    if !m.alt
+                        && !m.mac_cmd
+                        && match key {
+                            Key::PageUp | Key::PageDown | Key::Home | Key::End => !m.shift,
+                            Key::Space => !command,
+                            Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {
+                                !command && !m.shift
+                            }
+                            Key::Plus | Key::Equals => command,
+                            Key::Minus => command && !m.shift,
+                            _ => false,
+                        }
+                    {
+                        actions.push((*key, m.shift));
+                        return false;
+                    }
+                }
+                true
+            });
+            actions
+        });
+        for (key, shift) in events {
+            match key {
+                Key::Home | Key::End => {
+                    let first = key == Key::Home;
+                    self.go(if first {
+                        0
+                    } else {
+                        self.count().saturating_sub(1)
+                    })?;
+                    if self.view.is_positive() {
+                        let limit = self
+                            .row_layout(self.page / self.group_size(), self.view)?
+                            .limit(self.view);
+                        self.pan = vec2(limit.x, if first { limit.y } else { -limit.y });
+                    }
+                }
+                Key::PageUp | Key::PageDown => {
+                    self.keyboard_page(if key == Key::PageUp { -1 } else { 1 })?
+                }
+                Key::Plus | Key::Equals => self.change_zoom(self.zoom * 1.25),
+                Key::Minus => self.change_zoom(self.zoom / 1.25),
+                Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Space => {
+                    if !self.view.is_positive() {
+                        continue;
+                    }
+                    let limits = self
+                        .row_layout(self.page / self.group_size(), self.view)?
+                        .limit(self.view);
+                    let backward = key == Key::ArrowUp
+                        || key == Key::ArrowLeft
+                        || (key == Key::Space && shift);
+                    let dir = if backward { -1 } else { 1 };
+                    if matches!(key, Key::ArrowLeft | Key::ArrowRight) && limits.x > 0. {
+                        self.pan.x = (self.pan.x - dir as f32 * 54.).clamp(-limits.x, limits.x);
+                    } else if matches!(key, Key::ArrowLeft | Key::ArrowRight) {
+                        self.keyboard_page(dir)?;
+                    } else {
+                        let distance = if key == Key::Space {
+                            self.view.height() * 0.9
+                        } else {
+                            54.
+                        };
+                        let old = self.pan.y.clamp(-limits.y, limits.y);
+                        self.pan.y = (old - dir as f32 * distance).clamp(-limits.y, limits.y);
+                        if self.pan.y == old {
+                            self.keyboard_page(dir)?;
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            ctx.request_repaint();
+        }
+        Ok(())
+    }
+
+    fn keyboard_page(&mut self, dir: isize) -> Result<()> {
+        let group = self.group_size();
+        let row = self.page / group;
+        let next = row
+            .saturating_add_signed(dir)
+            .min(self.count().saturating_sub(1) / group);
+        if row != next {
+            self.go(next * group)?;
+            if self.view.is_positive() {
+                let limits = self.row_layout(next, self.view)?.limit(self.view);
+                self.pan = vec2(limits.x, if dir > 0 { limits.y } else { -limits.y });
+            }
+        }
+        Ok(())
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context, full: &mut bool) -> Result<()> {
         let key = |k| ctx.input(|i| i.key_pressed(k));
         let m = ctx.input(|i| i.modifiers);
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(_)))) {
+            return Ok(());
+        }
         if self.props
             && self.font_picker
             && self.edit.is_some()
@@ -282,6 +408,21 @@ impl DocumentTab {
             return Ok(());
         }
         if self.prompt.is_some() || !self.error.is_empty() {
+            return Ok(());
+        }
+        if self.mode == Mode::View
+            && m.command
+            && !m.shift
+            && !m.alt
+            && key(Key::A)
+            && self.canvas_keys(ctx)
+        {
+            self.selection = Some(TextSelection {
+                anchor: (0, 0),
+                // Clamp against each page's glyph count lazily; blank trailing pages are allowed.
+                end: (self.count() - 1, usize::MAX),
+            });
+            ctx.memory_mut(|mem| mem.request_focus(Id::new("pdf_canvas")));
             return Ok(());
         }
         if self.mode == Mode::View
@@ -317,8 +458,14 @@ impl DocumentTab {
             self.commit()?;
             return Ok(());
         }
+        self.document_keys(ctx)?;
+        if m.alt {
+            return Ok(());
+        }
         if m.command {
-            if key(Key::O) {
+            if key(Key::N) && !m.shift {
+                self.cmd = Some(Cmd::New)
+            } else if key(Key::O) {
                 self.cmd = Some(Cmd::Open)
             } else if key(Key::S) {
                 self.cmd = Some(Cmd::Save)
@@ -328,7 +475,7 @@ impl DocumentTab {
                 self.cmd = Some(Cmd::Bookmark(None))
             } else if key(Key::P) && m.shift {
                 self.props = !self.props
-            } else if key(Key::L) {
+            } else if (key(Key::L) || key(Key::G)) && !m.shift && self.doc.is_some() {
                 ctx.memory_mut(|m| m.request_focus(Id::new(("page_entry", self.id))))
             } else if key(Key::Num2) {
                 self.cmd = Some(Cmd::Spread)
@@ -336,18 +483,14 @@ impl DocumentTab {
                 self.cmd = Some(Cmd::Fit)
             } else if key(Key::Num0) {
                 self.cmd = Some(Cmd::Width)
-            } else if key(Key::PageUp) {
-                self.step(-1)?
-            } else if key(Key::PageDown) {
-                self.step(1)?
-            } else if self.edit.is_none() && !ctx.wants_keyboard_input() {
+            } else if self.canvas_keys(ctx) {
                 if key(Key::Z) {
-                    self.cmd = Some(Cmd::Undo)
+                    self.cmd = Some(if m.shift { Cmd::Redo } else { Cmd::Undo })
                 } else if key(Key::Y) {
                     self.cmd = Some(Cmd::Redo)
                 }
             }
-        } else if !ctx.wants_keyboard_input() && self.doc.is_some() {
+        } else if self.canvas_keys(ctx) {
             for (k, mode) in [
                 (Key::V, Mode::View),
                 (Key::E, Mode::Edit),
@@ -754,6 +897,18 @@ impl DocumentTab {
             Sense::click_and_drag()
         };
         let bg = ui.interact(viewport, Id::new("pdf_canvas"), sense);
+        if bg.has_focus() {
+            ctx.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    bg.id,
+                    EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
+        }
         let open_menu = bg.secondary_clicked();
         if open_menu {
             self.picture_menu = None;

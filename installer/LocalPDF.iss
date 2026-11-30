@@ -1,10 +1,10 @@
-﻿#ifndef PayloadDir
+#ifndef PayloadDir
   #error PayloadDir is required
 #endif
 #ifndef ProjectDir
   #error ProjectDir is required
 #endif
-#define AppVersion "1.0.6"
+#define AppVersion "1.0.7"
 
 [Setup]
 AppId={{6F40E14D-6239-463D-9006-D027C4FF2139}
