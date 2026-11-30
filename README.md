@@ -37,3 +37,7 @@ Windows x64에서 Rust와 해당 도구 체인의 C/C++ 링커를 준비한 뒤 
 ## 라이선스
 
 SimplePDF는 [AGPL-3.0-or-later](LICENSE)로 배포합니다. PDFium과 구성 요소의 라이선스는 [PDFium 라이선스 폴더](native/pdfium/BUILD_LICENSES)에 있습니다.
+
+### 영역 블러 및 스캔 PDF 텍스트 선택
+- 보기: 텍스트가 없는 페이지의 글자를 드래그하면 Windows OCR로 해당 페이지만 인식하고, 선택한 글자를 Ctrl+C로 복사할 수 있습니다. 원본은 수정하지 않습니다.
+- 영역 블러 (U): 사각형을 드래그한 뒤 Ctrl+S로 결과를 저장합니다. 적용한 페이지만 이미지로 변환되며, 영구 보안 가림이 아닙니다. Ctrl+Z로 취소할 수 있습니다.

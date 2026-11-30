@@ -204,6 +204,11 @@ pub fn run(dir: &Path) -> Result<()> {
         passed.push(
             "회전·클리핑·겹침·공유 이미지 개별 교체·원본 해상도 PNG 내보내기·투명도·저장·실행 취소",
         );
+        crate::blur::verify(tmp.path())?;
+        crate::app::verify_blur_drag()?;
+        #[cfg(windows)]
+        crate::app::verify_ocr_drag()?;
+        passed.push("영역 블러: 포인터·역방향·영역 경계·회전·다른 페이지 보존·실행 취소·재열기 / Windows OCR 드래그·복사");
         crate::app::verify_keyboard_navigation()?;
         passed.push("키보드: 단일/두 페이지 이동·처음/끝·방향키·한 화면 스크롤·확대/축소·연속/혼합 입력·검색과 페이지 입력·IME·대화상자 보호·새 문서와 탭 닫기");
         crate::app::verify_page_scroll()?;

@@ -102,6 +102,17 @@ impl Session {
         let work = crate::pictures::open(self.bytes(), &self.password)?;
         self.replace(crate::pictures::replace(work, number, picture, image)?)
     }
+    pub fn blur(&mut self, page: usize, rect: Rect) -> Result<()> {
+        ensure!(
+            self.doc.editable(),
+            "이 PDF는 편집 권한이 제한되어 있습니다."
+        );
+        ensure!(
+            !self.doc.encrypted(),
+            "암호화된 PDF는 원본 보호를 위해 블러를 적용할 수 없습니다."
+        );
+        self.replace(crate::blur::apply(self.bytes(), &self.doc, page, rect)?)
+    }
     fn replace(&mut self, data: Vec<u8>) -> Result<()> {
         let doc = Document::open(data.clone(), &self.password)?;
         ensure!(

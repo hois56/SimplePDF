@@ -52,6 +52,13 @@ fn nearest_glyph(glyphs: &[Glyph], point: Pos2, starting: bool) -> Option<usize>
         .map(|(i, _)| i)
 }
 
+struct OcrDrag {
+    page: usize,
+    start: Pos2,
+    end: Pos2,
+    result: std::sync::mpsc::Receiver<Result<Vec<Glyph>>>,
+}
+
 const SELECTION_COLOR: Color32 = Color32::from_rgba_premultiplied(19, 48, 84, 90);
 
 pub(super) fn selection_bands(glyphs: &[Glyph]) -> Vec<Rect> {
@@ -102,6 +109,83 @@ impl RowLayout {
     }
 }
 impl DocumentTab {
+    fn apply_blur(&mut self, page: usize, rect: Rect) -> Result<()> {
+        self.doc
+            .as_mut()
+            .context("PDF를 먼저 여세요.")?
+            .blur(page, rect)?;
+        self.invalidate();
+        self.blur_applied = true;
+        Ok(())
+    }
+    fn start_ocr_drag(&mut self, page: usize, start: Pos2) -> Result<()> {
+        if self.ocr_empty.contains(&page) || !self.session()?.doc.extractable() {
+            return Ok(());
+        }
+        if let Some(job) = &mut self.ocr {
+            if job.page == page {
+                job.start = start;
+                job.end = start;
+                return Ok(());
+            }
+        }
+        let page_doc = self.session()?.doc.page(page)?;
+        let size = page_doc.size;
+        let bitmap = page_doc.render(3_f32.min(3000. / size.max_elem()))?;
+        drop(page_doc);
+        let (tx, result) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("simplepdf-ocr".into())
+            .spawn(move || {
+                let _ = tx.send(crate::ocr::recognize(bitmap, size));
+            })?;
+        self.ocr = Some(OcrDrag {
+            page,
+            start,
+            end: start,
+            result,
+        });
+        Ok(())
+    }
+    fn poll_ocr_drag(&mut self, ctx: &egui::Context) -> Result<()> {
+        use std::sync::mpsc::TryRecvError;
+        let Some(job) = &self.ocr else {
+            return Ok(());
+        };
+        let result = match job.result.try_recv() {
+            Ok(v) => v,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(45));
+                return Ok(());
+            }
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("텍스트 인식이 중단됐습니다.")),
+        };
+        let job = self.ocr.take().unwrap();
+        let glyphs = result?;
+        if glyphs.is_empty() {
+            self.ocr_empty.insert(job.page);
+            return Ok(());
+        }
+        self.ensure_layout(job.page)?;
+        let layout = self.layouts.get_mut(&job.page).unwrap();
+        layout.glyphs = glyphs;
+        if self.find.open {
+            self.find.scan = 0;
+            self.find.found.clear();
+            self.find.active = 0;
+        }
+        if let (Some(a), Some(b)) = (
+            nearest_glyph(&layout.glyphs, job.start, true),
+            nearest_glyph(&layout.glyphs, job.end, false),
+        ) {
+            self.selection = Some(TextSelection {
+                anchor: (job.page, a),
+                end: (job.page, b),
+            });
+        }
+        ctx.request_repaint();
+        Ok(())
+    }
     fn selection_endpoint(
         &mut self,
         pages: &[VisiblePage],
@@ -397,6 +481,10 @@ impl DocumentTab {
                 self.prompt = None
             } else if self.edit.is_some() {
                 self.cancel_edit()
+            } else if self.drag.take().is_some() || self.ocr.take().is_some() {
+                ctx.request_repaint();
+            } else if self.mode == Mode::Blur {
+                self.choose_mode(Mode::View)?;
             } else if self.find.open {
                 self.find.open = false
             } else if self.selection.take().is_some() {
@@ -495,6 +583,7 @@ impl DocumentTab {
                 (Key::V, Mode::View),
                 (Key::E, Mode::Edit),
                 (Key::T, Mode::Text),
+                (Key::U, Mode::Blur),
                 (
                     Key::I,
                     if m.shift {
@@ -863,7 +952,7 @@ impl DocumentTab {
             return Ok(());
         }
         let blocked = self.prompt.is_some() || !self.error.is_empty() || self.job.is_some();
-        if !blocked {
+        if !blocked && !(self.mode == Mode::Blur && self.drag.is_some()) {
             self.wheel(&ctx, viewport)?;
         }
         let group = self.group_size();
@@ -924,6 +1013,14 @@ impl DocumentTab {
                 .find(|v| viewport.contains(p) && v.rect.contains(p))
                 .map(|v| (v.number, ((p - v.rect.min) / page_scale).to_pos2()))
         });
+        let drag_end = |p: usize| {
+            let screen = bg
+                .interact_pointer_pos()
+                .or_else(|| ctx.pointer_latest_pos())?;
+            let v = page_rects.iter().find(|v| v.number == p)?;
+            let visible = v.rect.intersect(viewport);
+            Some(((screen.clamp(visible.min, visible.max) - v.rect.min) / page_scale).to_pos2())
+        };
         let mut hovered_picture = None;
         if !blocked {
             if self.mode == Mode::View {
@@ -932,6 +1029,7 @@ impl DocumentTab {
                 }
                 if bg.clicked_by(PointerButton::Primary) {
                     self.selection = None;
+                    self.ocr = None;
                 }
                 if bg.drag_started_by(PointerButton::Primary) {
                     let start = ctx.input(|i| i.pointer.press_origin());
@@ -942,7 +1040,28 @@ impl DocumentTab {
                                 end: anchor,
                             });
                     if self.selection.is_some() {
+                        self.ocr = None;
                         bg.request_focus();
+                    } else if let Some((start, v)) = start.and_then(|pos| {
+                        page_rects
+                            .iter()
+                            .find(|v| v.rect.intersect(viewport).contains(pos))
+                            .map(|v| (pos, v))
+                    }) {
+                        self.ensure_layout(v.number)?;
+                        if !self.layouts[&v.number]
+                            .glyphs
+                            .iter()
+                            .any(|g| g.rect.is_positive() && !g.ch.is_control())
+                        {
+                            self.start_ocr_drag(
+                                v.number,
+                                ((start - v.rect.min) / page_scale).to_pos2(),
+                            )?;
+                            if self.ocr.is_some() {
+                                bg.request_focus();
+                            }
+                        }
                     }
                 }
                 if self.selection.is_some()
@@ -955,8 +1074,18 @@ impl DocumentTab {
                         selection.end = end;
                     }
                 }
+                if let Some(job) = &mut self.ocr {
+                    if bg.dragged_by(PointerButton::Primary)
+                        || bg.drag_stopped_by(PointerButton::Primary)
+                    {
+                        if let Some(end) = drag_end(job.page) {
+                            job.end = end;
+                        }
+                    }
+                }
+                self.poll_ocr_drag(&ctx)?;
             }
-            if matches!(self.mode, Mode::Text | Mode::AddImage)
+            if matches!(self.mode, Mode::Text | Mode::AddImage | Mode::Blur)
                 && bg.drag_started_by(PointerButton::Primary)
             {
                 if let Some(start) = ctx.input(|i| i.pointer.press_origin()) {
@@ -1024,7 +1153,7 @@ impl DocumentTab {
                     if hovered_picture.is_some() {
                         bg.clone().on_hover_cursor(CursorIcon::PointingHand);
                     }
-                } else if self.mode == Mode::AddImage {
+                } else if matches!(self.mode, Mode::AddImage | Mode::Blur) {
                     bg.clone().on_hover_cursor(CursorIcon::Crosshair);
                 } else if link.is_some() {
                     bg.clone().on_hover_cursor(CursorIcon::PointingHand);
@@ -1060,7 +1189,7 @@ impl DocumentTab {
                                 point,
                                 Some(Rect::from_min_size(point, vec2(180., 44.))),
                             )?,
-                            Mode::EditImage | Mode::AddImage => {}
+                            Mode::EditImage | Mode::AddImage | Mode::Blur => {}
                         }
                     }
                 }
@@ -1094,7 +1223,13 @@ impl DocumentTab {
                 self.menu(ui);
             });
             if bg.drag_stopped_by(PointerButton::Primary) {
-                if let (Some((p, start)), Some((i, end))) = (self.drag.take(), over) {
+                let active_drag = self.drag.take();
+                let endpoint = if self.mode == Mode::Blur {
+                    active_drag.and_then(|(p, _)| drag_end(p).map(|end| (p, end)))
+                } else {
+                    over
+                };
+                if let (Some((p, start)), Some((i, end))) = (active_drag, endpoint) {
                     if p == i {
                         let rect = Rect::from_two_pos(start, end);
                         if rect.width() > 4. && rect.height() > 4. {
@@ -1102,6 +1237,8 @@ impl DocumentTab {
                                 self.begin_edit(p, start, Some(rect))?
                             } else if self.mode == Mode::AddImage {
                                 self.cmd = Some(Cmd::InsertImage(p, rect));
+                            } else if self.mode == Mode::Blur {
+                                self.cmd = Some(Cmd::Blur(p, rect));
                             }
                         }
                     }
@@ -1202,12 +1339,24 @@ impl DocumentTab {
                     }
                 }
             }
-            if let (Some((p, start)), Some((q, end))) = (self.drag, over) {
+            let endpoint = if self.mode == Mode::Blur {
+                self.drag.and_then(|(p, _)| drag_end(p).map(|end| (p, end)))
+            } else {
+                over
+            };
+            if let (Some((p, start)), Some((q, end))) = (self.drag, endpoint) {
                 if i == p && i == q {
                     let b = Rect::from_two_pos(
                         r.min + start.to_vec2() * page_scale,
                         r.min + end.to_vec2() * page_scale,
                     );
+                    if self.mode == Mode::Blur {
+                        painter.rect_filled(
+                            b,
+                            1.,
+                            Color32::from_rgba_unmultiplied(46, 112, 195, 42),
+                        );
+                    }
                     painter.rect_stroke(
                         b,
                         1.,
@@ -1220,6 +1369,26 @@ impl DocumentTab {
         }
         if Instant::now() < self.quality {
             ctx.request_repaint_after(self.quality.saturating_duration_since(Instant::now()));
+        }
+        if self.ocr.is_some() || self.mode == Mode::Blur {
+            let caption = if self.ocr.is_some() {
+                "이 페이지의 글자를 인식하는 중…"
+            } else {
+                "드래그해서 블러 영역 지정 · Esc로 종료"
+            };
+            let painter = ui.painter();
+            let galley =
+                painter.layout_no_wrap(caption.into(), FontId::proportional(12.), Color32::WHITE);
+            let origin = pos2(
+                viewport.left() + 13.,
+                viewport.bottom() - galley.size().y - 13.,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(origin, galley.size()).expand2(vec2(8., 4.)),
+                3.,
+                Color32::from_rgb(30, 60, 100),
+            );
+            painter.galley(origin, galley, Color32::WHITE);
         }
         let groups = self.count().div_ceil(group);
         let thumb_h = (viewport.height() / groups as f32

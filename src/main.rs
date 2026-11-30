@@ -1,10 +1,12 @@
 #![windows_subsystem = "windows"]
 mod app;
+mod blur;
 mod export;
 mod ffi;
 mod fonts;
 mod forms;
 mod instance;
+mod ocr;
 mod pdf;
 mod pictures;
 mod session;

@@ -21,6 +21,7 @@ enum Mode {
     Text,
     AddImage,
     EditImage,
+    Blur,
 }
 impl Mode {
     fn label(self) -> &'static str {
@@ -30,6 +31,7 @@ impl Mode {
             Self::Text => "텍스트 추가",
             Self::AddImage => "이미지 추가",
             Self::EditImage => "이미지 편집",
+            Self::Blur => "영역 블러",
         }
     }
 }
@@ -51,6 +53,7 @@ enum Cmd {
     Export(&'static str),
     Images,
     InsertImage(usize, Rect),
+    Blur(usize, Rect),
     ReplaceImage(usize, crate::pictures::Picture),
     ExportPicture(usize, usize, crate::pictures::Picture),
     Office,
@@ -125,6 +128,10 @@ struct DocumentTab {
     edit_error: String,
     drag: Option<(usize, Pos2)>,
     selection: Option<TextSelection>,
+    ocr: Option<OcrDrag>,
+    ocr_empty: HashSet<usize>,
+    blur_notice: bool,
+    blur_applied: bool,
     chosen_face: String,
     font_query: String,
     font_picker: bool,
@@ -208,6 +215,10 @@ impl DocumentTab {
             edit_error: String::new(),
             drag: None,
             selection: None,
+            ocr: None,
+            ocr_empty: HashSet::new(),
+            blur_notice: false,
+            blur_applied: false,
             chosen_face: String::new(),
             font_query: String::new(),
             font_picker: false,
@@ -264,6 +275,9 @@ impl DocumentTab {
         self.layouts.clear();
         self.selection = None;
         self.toc.clear();
+        self.drag = None;
+        self.ocr = None;
+        self.ocr_empty.clear();
         self.pictures.clear();
         self.picture_source = None;
         self.picture_menu = None;
@@ -289,6 +303,8 @@ impl DocumentTab {
         self.pan = Vec2::ZERO;
         self.find = Default::default();
         self.mode = Mode::View;
+        self.blur_notice = false;
+        self.blur_applied = false;
         self.props = false;
         self.invalidate();
     }
@@ -301,6 +317,17 @@ impl DocumentTab {
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "문서.pdf".into());
+        let name = if self.blur_applied && !name.to_lowercase().ends_with(" - 블러.pdf") {
+            format!(
+                "{} - 블러.pdf",
+                Path::new(&name)
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            )
+        } else {
+            name
+        };
         let Some(file) = rfd::FileDialog::new()
             .add_filter("PDF", &["pdf"])
             .set_file_name(name)
@@ -317,8 +344,11 @@ impl DocumentTab {
             return Ok(true);
         }
         // Headless verification must never wait for a native Save prompt.
-        ensure!(std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--self-test")),
-                "검증 중 예기치 않은 저장 확인: {}", self.title());
+        ensure!(
+            std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--self-test")),
+            "검증 중 예기치 않은 저장 확인: {}",
+            self.title()
+        );
         use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
         match MessageDialog::new()
             .set_title("SimplePDF")
@@ -411,6 +441,8 @@ impl DocumentTab {
         }
     }
     fn go(&mut self, page: usize) -> Result<()> {
+        self.ocr = None;
+        self.drag = None;
         self.commit()?;
         self.selection = None;
         self.page = page.min(self.count().saturating_sub(1));
@@ -439,6 +471,12 @@ impl DocumentTab {
     }
     fn choose_mode(&mut self, m: Mode) -> Result<()> {
         self.commit()?;
+        if m == Mode::Blur {
+            ensure!(
+                !self.session()?.doc.encrypted(),
+                "암호화된 PDF는 원본 보호를 위해 블러를 적용할 수 없습니다."
+            );
+        }
         if m != Mode::View {
             ensure!(
                 self.session()?.doc.editable(),
@@ -450,6 +488,7 @@ impl DocumentTab {
             self.pictures.clear();
         }
         self.drag = None;
+        self.ocr = None;
         self.selection = None;
         self.picture_menu = None;
         self.mode = m;
@@ -523,6 +562,21 @@ impl DocumentTab {
                     let fit = crate::pictures::fill_frame(&img, rect.size());
                     self.apply(|d| d.page(page)?.add_image(rect, &fit))?;
                 }
+            }
+            Cmd::Blur(page, rect) => {
+                self.commit()?;
+                if !self.blur_notice {
+                    if rfd::MessageDialog::new()
+                        .set_title("영역 블러")
+                        .set_description("선택한 사각형 안에 블러를 적용합니다. 적용한 페이지만 이미지로 변환되어 그 페이지의 텍스트·링크·양식을 편집하거나 사용할 수 없게 됩니다. 블러는 민감정보의 영구 삭제 기능이 아닙니다. 적용할까요?")
+                        .set_buttons(rfd::MessageButtons::YesNo)
+                        .show() != rfd::MessageDialogResult::Yes
+                    {
+                        return Ok(());
+                    }
+                    self.blur_notice = true;
+                }
+                self.apply_blur(page, rect)?;
             }
             Cmd::ExportPicture(page, index, picture) => {
                 let s = self.session()?;
@@ -829,6 +883,7 @@ impl DocumentTab {
                                     Mode::Text,
                                     Mode::AddImage,
                                     Mode::EditImage,
+                                    Mode::Blur,
                                 ] {
                                     if ui.selectable_label(m == self.mode, m.label()).clicked() {
                                         if let Err(e) = self.choose_mode(m) {
@@ -893,9 +948,12 @@ impl DocumentTab {
                         );
                         if entry.gained_focus() {
                             let mut state = TextEdit::load_state(ctx, entry.id).unwrap_or_default();
-                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                                egui::text::CCursor::new(0), egui::text::CCursor::new(self.page_text.chars().count())
-                            )));
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(0),
+                                    egui::text::CCursor::new(self.page_text.chars().count()),
+                                )));
                             state.store(ctx, entry.id);
                         }
                         if entry.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -1045,6 +1103,7 @@ include!("properties.rs");
 include!("view.rs");
 include!("tabs.rs");
 include!("keyboard_verify.rs");
+include!("blur_verify.rs");
 pub fn verify_image_modes() -> Result<()> {
     let ctx = egui::Context::default();
     let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -1336,10 +1395,16 @@ pub fn verify_controls(path: &Path) -> Result<()> {
         tick(app, events, modifiers, frame);
     };
     press(&mut app, Key::A, Modifiers::COMMAND, &mut frame);
-    ensure!(app.tabs[0].selection.is_some(), "보기에서 Ctrl+A 문서 텍스트 선택");
+    ensure!(
+        app.tabs[0].selection.is_some(),
+        "보기에서 Ctrl+A 문서 텍스트 선택"
+    );
     let all = tick(&mut app, vec![Event::Copy], Modifiers::CTRL, &mut frame);
-    ensure!(all.platform_output.commands.iter().any(|cmd| matches!(cmd,
-        egui::OutputCommand::CopyText(text) if text.contains("SimplePDF"))), "선택한 PDF 본문 복사");
+    ensure!(
+        all.platform_output.commands.iter().any(|cmd| matches!(cmd,
+        egui::OutputCommand::CopyText(text) if text.contains("SimplePDF"))),
+        "선택한 PDF 본문 복사"
+    );
     press(&mut app, Key::Escape, Modifiers::NONE, &mut frame);
     press(&mut app, Key::Num2, Modifiers::COMMAND, &mut frame);
     ensure!(app.tabs[0].spread, "두 페이지 전환");
@@ -1430,7 +1495,10 @@ pub fn verify_controls(path: &Path) -> Result<()> {
     let editing_page = app.tabs[0].page;
     press(&mut app, Key::PageDown, Modifiers::NONE, &mut frame);
     press(&mut app, Key::End, Modifiers::NONE, &mut frame);
-    ensure!(app.tabs[0].page == editing_page, "문구 수정 중 페이지 이동 방지");
+    ensure!(
+        app.tabs[0].page == editing_page,
+        "문구 수정 중 페이지 이동 방지"
+    );
     ensure!(
         app.tabs[0]
             .edit
