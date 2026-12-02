@@ -37,6 +37,15 @@ pub fn run(dir: &Path) -> Result<()> {
         }
         let codes = Document::open(codes.bytes()?, "")?;
         let glyphs = codes.page(0)?.layout()?.glyphs;
+        let search_glyphs = codes.page(0)?.search_glyphs()?;
+        ensure!(
+            glyphs.len() == search_glyphs.len()
+                && glyphs
+                    .iter()
+                    .zip(&search_glyphs)
+                    .all(|(a, b)| a.ch == b.ch && a.rect == b.rect),
+            "검색 전용 추출은 전체 레이아웃과 같은 문자·좌표를 반환해야 함"
+        );
         let line_end = glyphs
             .iter()
             .position(|g| matches!(g.ch, '\r' | '\n'))
@@ -124,6 +133,78 @@ pub fn run(dir: &Path) -> Result<()> {
                 == 1
         );
         passed.push("접두어·접미어가 있는 문자열의 포함 검색 및 일치 부분 강조");
+        // Use the same generated manual page repeatedly to compare the old search path
+        // (full editing layout) to the text-only and cached paths without external PDFs.
+        let mut fixture = lopdf::Document::with_version("1.4");
+        let pages = fixture.new_object_id();
+        let font = fixture.add_object(lopdf::dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"
+        });
+        let mut content = String::new();
+        for line in 0..34 {
+            let y = 805 - line * 22;
+            content.push_str(&format!(
+                "0 G 0.5 w 24 {} m 570 {} l S BT /F1 10 Tf 28 {y} Td (Manual line {line:02}: Servo drive 0x282A status and recovery) Tj ET\n",
+                y - 5, y - 5
+            ));
+        }
+        let contents = fixture.add_object(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            content.into_bytes(),
+        ));
+        let kids: Vec<lopdf::Object> = (0..100)
+            .map(|_| {
+                fixture
+                    .add_object(lopdf::dictionary! {
+                        "Type" => "Page", "Parent" => pages, "Contents" => contents
+                    })
+                    .into()
+            })
+            .collect();
+        fixture.objects.insert(
+            pages,
+            lopdf::dictionary! {
+                "Type" => "Pages", "Kids" => kids, "Count" => 100,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => lopdf::dictionary! {"Font" => lopdf::dictionary! {"F1" => font}}
+            }
+            .into(),
+        );
+        let root = fixture.add_object(lopdf::dictionary! {"Type" => "Catalog", "Pages" => pages});
+        fixture.trailer.set("Root", root);
+        let mut manual = vec![];
+        fixture.save_to(&mut manual)?;
+        let baseline_doc = Document::open(manual.clone(), "")?;
+        let fast_doc = Document::open(manual, "")?;
+        let start = std::time::Instant::now();
+        let mut baseline = 0;
+        for page in 0..baseline_doc.count() {
+            let layout = baseline_doc.page(page)?.layout()?;
+            baseline += session::hits(&layout.glyphs, "282a", defaults).len();
+        }
+        let layout_ms = start.elapsed().as_millis();
+        let start = std::time::Instant::now();
+        let query = session::SearchQuery::new("282a", defaults);
+        let mut cache = vec![];
+        let mut fast = 0;
+        for page in 0..fast_doc.count() {
+            let glyphs = fast_doc.page(page)?.search_glyphs()?;
+            fast += session::search_hits(&glyphs, &query).len();
+            cache.push(glyphs);
+        }
+        let text_ms = start.elapsed().as_millis();
+        let start = std::time::Instant::now();
+        let cached: usize = cache
+            .iter()
+            .map(|g| session::search_hits(g, &query).len())
+            .sum();
+        let cached_ms = start.elapsed().as_millis();
+        ensure!(
+            baseline == 3400 && fast == baseline && cached == baseline,
+            "100-page search parity: {baseline} / {fast} / {cached}"
+        );
+        std::fs::write(dir.join("search-performance.txt"),
+            format!("100 pages / {baseline} matches\nfull layout: {layout_ms} ms\ntext only: {text_ms} ms\ncached text: {cached_ms} ms\n"))?;
         s.apply(|d| d.page(0)?.edit(&edit))?;
         let layout = s.doc.page(0)?.layout()?;
         ensure!(

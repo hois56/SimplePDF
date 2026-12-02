@@ -293,11 +293,7 @@ impl DocumentTab {
         self.ensure_layout(job.page)?;
         let layout = self.layouts.get_mut(&job.page).unwrap();
         layout.glyphs = glyphs;
-        if self.find.open {
-            self.find.scan = 0;
-            self.find.found.clear();
-            self.find.active = 0;
-        }
+        self.find.reset_matches();
         if let (Some(a), Some(b)) = (
             nearest_glyph(&layout.glyphs, job.start, true)
                 .or_else(|| nearest_row_start(&layout.glyphs, job.start, job.end)),
@@ -374,11 +370,13 @@ impl DocumentTab {
     }
     fn search_ui(&mut self, ctx: &egui::Context) -> Result<()> {
         let width = (self.view.width() - 33.).clamp(146., 344.);
+        let total = self.count();
         Area::new(Id::new(("find_overlay", self.id)))
             .order(Order::Foreground)
             .fixed_pos(pos2(self.view.right() - width - 19., self.view.top() + 7.))
             .show(ctx, |ui| {
                 Frame::popup(ui.style()).inner_margin(5).show(ui, |ui| {
+                    ui.set_width(width);
                     let mut changed = false;
                     ui.horizontal(|ui| {
                         let res = ui.add(
@@ -386,24 +384,13 @@ impl DocumentTab {
                                 .return_key(None)
                                 .id(Id::new(("search_entry", self.id)))
                                 .hint_text("문서 검색")
-                                .desired_width((width - 154.).max(32.)),
+                                .desired_width((width - 100.).max(32.)),
                         );
                         if self.find.focus {
                             res.request_focus();
                             self.find.focus = false
                         }
                         changed = res.changed();
-                        if width > 240. {
-                            ui.label(format!(
-                                "{} / {}",
-                                if self.find.found.is_empty() {
-                                    0
-                                } else {
-                                    self.find.active + 1
-                                },
-                                self.find.found.len()
-                            ));
-                        }
                         if icon(ui, "prev", "이전 결과", false).clicked() {
                             if let Err(e) = self.search_step(-1) {
                                 self.error = e.to_string()
@@ -418,22 +405,30 @@ impl DocumentTab {
                             self.find.open = false
                         }
                     });
-                    if ui
-                        .checkbox(&mut self.find.options.match_case, "대소문자 구분")
-                        .changed()
-                    {
-                        changed = true;
-                        ui.memory_mut(|m| m.request_focus(Id::new(("search_entry", self.id))));
-                    }
-                    if changed {
-                        self.find.scan = 0;
-                        self.find.found.clear();
-                        self.find.active = 0;
-                        self.find.deadline = Instant::now() + Duration::from_millis(160);
+                    let narrow = width < 264.;
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut self.find.options.match_case, "대소문자 구분")
+                            .changed()
+                        {
+                            changed = true;
+                            ui.memory_mut(|m| m.request_focus(Id::new(("search_entry", self.id))));
+                        }
+                        if changed {
+                            self.find.reset_matches();
+                            self.find.deadline = Instant::now() + Duration::from_millis(100);
+                        }
+                        if !narrow {
+                            ui.add_space(12.);
+                            self.search_status_ui(ui, total);
+                        }
+                    });
+                    if narrow {
+                        self.search_status_ui(ui, total);
                     }
                 });
             });
-        if !self.find.query.trim().is_empty() && self.find.scan < self.count() {
+        if self.find.open && !self.find.query.trim().is_empty() && self.find.scan < total {
             if Instant::now() < self.find.deadline {
                 ctx.request_repaint_after(
                     self.find.deadline.saturating_duration_since(Instant::now()),
@@ -442,12 +437,35 @@ impl DocumentTab {
             }
             let start = Instant::now();
             let initial = self.find.found.is_empty();
-            while self.find.scan < self.count() {
+            let query = session::SearchQuery::new(&self.find.query, self.find.options);
+            let scanned = self.find.scan;
+            while self.find.scan < total {
                 let idx = self.find.scan;
-                let layout = self.session()?.doc.page(idx)?.layout()?;
-                for boxes in session::hits(&layout.glyphs, &self.find.query, self.find.options) {
-                    self.find.found.push((idx, boxes))
-                }
+                let hits = if let Some(layout) = self.layouts.get(&idx) {
+                    session::search_hits(&layout.glyphs, &query)
+                } else if let Some(glyphs) = self.find.glyph_cache.get(&idx) {
+                    session::search_hits(glyphs, &query)
+                } else {
+                    match self
+                        .session()?
+                        .doc
+                        .page(idx)
+                        .and_then(|p| p.search_glyphs())
+                    {
+                        Ok(glyphs) => {
+                            let hits = session::search_hits(&glyphs, &query);
+                            self.find.cache_page(idx, glyphs);
+                            hits
+                        }
+                        Err(_) => {
+                            self.find.failed_pages += 1;
+                            vec![]
+                        }
+                    }
+                };
+                self.find
+                    .found
+                    .extend(hits.into_iter().map(|boxes| (idx, boxes)));
                 self.find.scan += 1;
                 if start.elapsed() > Duration::from_millis(8) {
                     break;
@@ -456,11 +474,20 @@ impl DocumentTab {
             if initial && !self.find.found.is_empty() {
                 self.search_step(0)?
             }
-            if self.find.scan < self.count() {
+            // The overlay was painted before this batch, including the final status.
+            if self.find.scan != scanned {
                 ctx.request_repaint()
             }
         }
         Ok(())
+    }
+    fn search_status_ui(&self, ui: &mut Ui, total: usize) {
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.label(self.find.status(total));
+            if !self.find.query.trim().is_empty() && self.find.scan < total {
+                ui.add(Spinner::new().size(12.));
+            }
+        });
     }
     /// Keyboard navigation belongs to the page, never an editor, menu or tab-focused control.
     fn canvas_keys(&self, ctx: &egui::Context) -> bool {

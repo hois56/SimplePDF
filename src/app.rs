@@ -90,6 +90,9 @@ struct Find {
     active: usize,
     focus: bool,
     deadline: Instant,
+    glyph_cache: HashMap<usize, Vec<Glyph>>,
+    glyph_bytes: usize,
+    failed_pages: usize,
 }
 impl Default for Find {
     fn default() -> Self {
@@ -102,6 +105,58 @@ impl Default for Find {
             active: 0,
             focus: false,
             deadline: Instant::now(),
+            glyph_cache: HashMap::new(),
+            glyph_bytes: 0,
+            failed_pages: 0,
+        }
+    }
+}
+impl Find {
+    fn reset_matches(&mut self) {
+        self.scan = 0;
+        self.found.clear();
+        self.active = 0;
+        self.failed_pages = 0;
+    }
+
+    fn reset_document(&mut self) {
+        self.reset_matches();
+        self.glyph_cache.clear();
+        self.glyph_bytes = 0;
+    }
+
+    fn status(&self, total: usize) -> String {
+        if self.query.trim().is_empty() {
+            "검색어를 입력하세요".into()
+        } else if self.scan < total {
+            format!(
+                "검색 중… {}/{}페이지 · {}건",
+                self.scan,
+                total,
+                self.found.len()
+            )
+        } else if self.failed_pages > 0 {
+            format!(
+                "검색 일부 실패 · {}페이지 · {}건",
+                self.failed_pages,
+                self.found.len()
+            )
+        } else if self.found.is_empty() {
+            "결과 없음".into()
+        } else {
+            format!("{} / {}건", self.active + 1, self.found.len())
+        }
+    }
+
+    fn cache_page(&mut self, page: usize, glyphs: Vec<Glyph>) {
+        // Keep repeated find operations fast without keeping unbounded PDF text in memory.
+        const LIMIT: usize = 64 * 1024 * 1024;
+        let bytes = glyphs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Glyph>());
+        if self.glyph_bytes.saturating_add(bytes) <= LIMIT {
+            self.glyph_cache.insert(page, glyphs);
+            self.glyph_bytes += bytes;
         }
     }
 }
@@ -294,9 +349,7 @@ impl DocumentTab {
         self.edit_error.clear();
         self.collapsed.clear();
         self.chosen_bookmark = None;
-        self.find.scan = 0;
-        self.find.found.clear();
-        self.find.active = 0;
+        self.find.reset_document();
         self.page = self.page.min(self.count().saturating_sub(1));
         self.page_text = (self.page + 1).to_string();
     }
@@ -1425,18 +1478,34 @@ pub fn verify_controls(path: &Path) -> Result<()> {
     ensure!(app.tabs[0].spread, "두 페이지 전환");
     press(&mut app, Key::F, Modifiers::COMMAND, &mut frame);
     ensure!(app.tabs[0].find.open, "검색창");
-    tick(
+    let searching = tick(
         &mut app,
         vec![Event::Text("p".into())],
         Modifiers::NONE,
         &mut frame,
     );
+    ensure!(
+        label_position(
+            &searching,
+            &format!("검색 중… 0/{}페이지 · 0건", app.tabs[0].count())
+        )
+        .is_some(),
+        "검색 시작 상태"
+    );
     app.tabs[0].find.deadline = Instant::now();
-    let mut output = tick(&mut app, vec![], Modifiers::NONE, &mut frame);
+    tick(&mut app, vec![], Modifiers::NONE, &mut frame);
     ensure!(
         !app.tabs[0].find.options.match_case && app.tabs[0].find.found.len() == 2,
         "기본 검색은 p와 P를 모두 찾아야 함"
     );
+    let output = tick(&mut app, vec![], Modifiers::NONE, &mut frame);
+    let option = label_position(&output, "대소문자 구분").context("검색 옵션")?;
+    let count_pos = label_position(&output, "1 / 2건").context("검색 결과 위치")?;
+    ensure!(
+        count_pos.x - option.x > 110. && (count_pos.y - option.y).abs() < 4.,
+        "검색 옵션 왼쪽, 결과 오른쪽: {option:?}, {count_pos:?}"
+    );
+    let mut output = output;
     for (label, count) in [("대소문자 구분", 1), ("대소문자 구분", 2)] {
         let pos = label_position(&output, label).context("검색 옵션 위치")?;
         tick(
@@ -1476,6 +1545,16 @@ pub fn verify_controls(path: &Path) -> Result<()> {
             "Enter로 검색 결과 이동 후 입력 포커스 유지"
         );
     }
+    let tab = &mut app.tabs[0];
+    tab.find.query = "NO-MATCH-4BE7".into();
+    tab.find.reset_matches();
+    tab.find.deadline = Instant::now();
+    tick(&mut app, vec![], Modifiers::NONE, &mut frame);
+    let output = tick(&mut app, vec![], Modifiers::NONE, &mut frame);
+    ensure!(
+        label_position(&output, "결과 없음").is_some(),
+        "검색 완료 후 결과 없음 표시"
+    );
     app.tabs[0].find.open = false;
     app.tabs[0].execute(Cmd::Fit)?;
     app.tabs[0].spread = false;

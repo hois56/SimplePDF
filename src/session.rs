@@ -343,22 +343,47 @@ fn fold(c: char, match_case: bool) -> Vec<char> {
         .filter(|c| *c != '\u{ad}' && *c != '\u{2}')
         .collect()
 }
+pub struct SearchQuery {
+    needle: Vec<char>,
+    code: bool,
+    match_case: bool,
+}
+
+impl SearchQuery {
+    pub fn new(query: &str, options: SearchOptions) -> Self {
+        let needle: Vec<char> = query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .flat_map(|c| fold(c, options.match_case))
+            .collect();
+        let code = needle.iter().all(char::is_ascii_alphanumeric)
+            && needle.iter().any(char::is_ascii_alphabetic)
+            && needle.iter().any(char::is_ascii_digit);
+        Self {
+            needle,
+            code,
+            match_case: options.match_case,
+        }
+    }
+}
+
 pub fn hits(glyphs: &[Glyph], query: &str, options: SearchOptions) -> Vec<Vec<Rect>> {
-    let needle: Vec<char> = query
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .flat_map(|c| fold(c, options.match_case))
-        .collect();
-    if needle.is_empty() {
+    search_hits(glyphs, &SearchQuery::new(query, options))
+}
+
+pub fn search_hits(glyphs: &[Glyph], query: &SearchQuery) -> Vec<Vec<Rect>> {
+    let SearchQuery {
+        ref needle,
+        code,
+        match_case,
+    } = *query;
+    if needle.is_empty() || glyphs.is_empty() {
         return vec![];
     }
-    let code = needle.iter().all(char::is_ascii_alphanumeric)
-        && needle.iter().any(char::is_ascii_alphabetic)
-        && needle.iter().any(char::is_ascii_digit);
-    let mut hay = vec![];
-    let mut indices = vec![];
+    let mut hay = Vec::with_capacity(glyphs.len());
+    let mut indices = Vec::with_capacity(glyphs.len());
     for (i, g) in glyphs.iter().enumerate() {
         if !code
             && g.ch == '-'
@@ -368,7 +393,7 @@ pub fn hits(glyphs: &[Glyph], query: &str, options: SearchOptions) -> Vec<Vec<Re
         {
             continue;
         }
-        for c in fold(g.ch, options.match_case) {
+        let mut push = |c: char| {
             let c = if c == '\r' || c == '\n' {
                 '\n'
             } else if c.is_whitespace() {
@@ -376,11 +401,23 @@ pub fn hits(glyphs: &[Glyph], query: &str, options: SearchOptions) -> Vec<Vec<Re
             } else {
                 c
             };
-            if c == '\n' && hay.last() == Some(&'\n') {
-                continue;
+            if c != '\n' || hay.last() != Some(&'\n') {
+                hay.push(c);
+                indices.push(i);
             }
-            hay.push(c);
-            indices.push(i)
+        };
+        if g.ch.is_ascii() {
+            if g.ch != '\u{2}' {
+                push(if match_case {
+                    g.ch
+                } else {
+                    g.ch.to_ascii_lowercase()
+                });
+            }
+        } else {
+            for c in fold(g.ch, match_case) {
+                push(c);
+            }
         }
     }
     let mut out = vec![];
@@ -388,7 +425,7 @@ pub fn hits(glyphs: &[Glyph], query: &str, options: SearchOptions) -> Vec<Vec<Re
     while i < hay.len() {
         let mut cursor = i;
         let mut matched = true;
-        for &c in &needle {
+        for &c in needle {
             if c == ' ' {
                 let start = cursor;
                 while cursor < hay.len() && hay[cursor].is_whitespace() {

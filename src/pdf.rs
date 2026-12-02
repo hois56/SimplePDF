@@ -426,7 +426,6 @@ impl Page<'_> {
             let mut runs = vec![];
             let mut graphics = vec![];
             let mut rules = vec![];
-            let mut glyphs = vec![];
             for i in 0..FPDFPage_CountObjects(self.h) {
                 let obj = FPDFPage_GetObject(self.h, i);
                 if obj.is_null() {
@@ -514,7 +513,26 @@ impl Page<'_> {
                     safe_overlay,
                 });
             }
-            for i in 0..FPDFText_CountChars(text.0) {
+            Ok(Layout {
+                runs,
+                graphics,
+                rules,
+                glyphs: self.read_glyphs(&text),
+            })
+        }
+    }
+    pub fn search_glyphs(&self) -> Result<Vec<Glyph>> {
+        let text = Text(checked(
+            unsafe { FPDFText_LoadPage(self.h) },
+            "텍스트 읽기",
+        )?);
+        Ok(self.read_glyphs(&text))
+    }
+    fn read_glyphs(&self, text: &Text) -> Vec<Glyph> {
+        unsafe {
+            let count = FPDFText_CountChars(text.0).max(0);
+            let mut glyphs = Vec::with_capacity(count as usize);
+            for i in 0..count {
                 if let Some(ch) = char::from_u32(FPDFText_GetUnicode(text.0, i)) {
                     let (mut l, mut r, mut b, mut t) = (0., 0., 0., 0.);
                     let rect =
@@ -529,12 +547,7 @@ impl Page<'_> {
                     glyphs.push(Glyph { ch, rect });
                 }
             }
-            Ok(Layout {
-                runs,
-                graphics,
-                rules,
-                glyphs,
-            })
+            glyphs
         }
     }
     pub fn link(&self, pos: Pos2) -> Option<Destination> {
