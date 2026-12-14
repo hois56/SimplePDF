@@ -1,21 +1,21 @@
 use eframe::egui::text::LayoutJob;
 
 impl DocumentTab {
-    fn select_face(&mut self, face: Option<&fonts::Face>) -> Result<()> {
+    fn select_face(&mut self, face: Option<&fonts::Face>, ctx: &egui::Context) -> Result<()> {
         let edit = self.edit.as_mut().context("편집할 문구")?;
-        self.editor_font = if let Some(f) = face {
+        self.editor_font = if let Some(f) = face.filter(|_| edit.runs.is_empty()) {
             let mut data = FontData::from_owned(std::fs::read(&f.path)?);
             data.index = f.index;
             Some(std::sync::Arc::new(data))
         } else {
-            self.original_editor_font.clone()
+            None
         };
         edit.style.font = face.map(|f| f.path.clone());
         self.chosen_face = face.map(|f| f.label.clone()).unwrap_or_default();
         self.refresh_editor_font = true;
         self.font_picker = false;
         self.edit_focus = true;
-        self.update_preview();
+        ctx.request_repaint();
         Ok(())
     }
     fn face_list(&mut self, ui: &mut Ui, opened: bool) {
@@ -115,7 +115,7 @@ impl DocumentTab {
                 });
         }
         if let Some(face) = pick {
-            if let Err(err) = self.select_face(face) {
+            if let Err(err) = self.select_face(face, ui.ctx()) {
                 self.error = err.to_string();
             }
         }
@@ -256,10 +256,7 @@ impl DocumentTab {
                             });
                         });
                         if changed {
-                            self.update_preview();
-                        }
-                        if !self.edit_error.is_empty() {
-                            ui.colored_label(Color32::DARK_RED, &self.edit_error);
+                            ctx.request_repaint();
                         }
                         ui.add_space(6.);
                         ui.separator();

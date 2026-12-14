@@ -10,12 +10,24 @@ use lopdf::{
 
 #[derive(Clone)]
 pub struct Picture {
+    pub(crate) image_id: Option<ObjectId>,
     path: Vec<usize>,
     pub corners: [Pos2; 4],
+    // Raster source dimensions, or the PNG export resolution for a vector illustration.
     pub pixels: [u32; 2],
     clip: Rect,
+    form_box: Option<[f32; 4]>,
 }
 impl Picture {
+    pub fn label(&self) -> String {
+        if self.form_box.is_some() {
+            let size = self.size();
+            format!("벡터 그림 · {:.0} × {:.0} pt", size.x, size.y)
+        } else {
+            let [w, h] = self.pixels;
+            format!("{w} × {h} px")
+        }
+    }
     pub fn contains(&self, point: Pos2) -> bool {
         let [a, b, _, d] = self.corners;
         let (u, v, p) = (b - a, d - a, point - a);
@@ -29,7 +41,7 @@ impl Picture {
     pub fn bounds(&self) -> Rect {
         Rect::from_points(&self.corners).intersect(self.clip)
     }
-    fn size(&self) -> Vec2 {
+    pub(crate) fn size(&self) -> Vec2 {
         Vec2::new(
             self.corners[0].distance(self.corners[1]),
             self.corners[0].distance(self.corners[3]),
@@ -148,6 +160,20 @@ fn scope<'a>(d: &'a Document, form: &'a Stream, parent: &'a Dictionary) -> &'a D
         .and_then(|v| forms::dict(d, v))
         .unwrap_or(parent)
 }
+fn vector_artwork(ops: &[Operation], covers_page: bool) -> bool {
+    let mut painted = false;
+    for op in ops {
+        match op.operator.as_str() {
+            // Descend into containers of separately placed images. A local drawing can
+            // include dimension labels, but a page-sized text layout is not one illustration.
+            "Do" | "BI" => return false,
+            "Tj" | "TJ" | "'" | "\"" if covers_page => return false,
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "sh" => painted = true,
+            _ => {}
+        }
+    }
+    painted
+}
 struct Scan<'a, 'p> {
     doc: &'a Document,
     page: &'a Page<'p>,
@@ -155,6 +181,56 @@ struct Scan<'a, 'p> {
     visited: usize,
 }
 impl Scan<'_, '_> {
+    fn walk_form(
+        &mut self,
+        form: &Stream,
+        parent: &Dictionary,
+        mut matrix: Transform,
+        clip: Rect,
+        path: &mut Vec<usize>,
+    ) -> Result<()> {
+        if let Ok(v) = form.dict.get_deref(b"Matrix", self.doc) {
+            matrix = matrix.then(Transform::read(v.as_array()?)?);
+        }
+        let ops = operations(form.get_plain_content()?)?;
+        let resources = scope(self.doc, form, parent);
+        let bbox = form
+            .dict
+            .get_deref(b"BBox", self.doc)
+            .and_then(Object::as_array);
+        let Ok([l, b, r, t]) = bbox.map(Vec::as_slice) else {
+            return self.walk(&ops, resources, matrix, clip, path);
+        };
+        let (l, b, r, t) = (l.as_float()?, b.as_float()?, r.as_float()?, t.as_float()?);
+        let corners = matrix.corners(self.page, l, b, r - l, t - b);
+        let bounds = clip.intersect(Rect::from_points(&corners));
+        if !bounds.is_positive() {
+            return Ok(());
+        }
+        let covers_page =
+            bounds.width() >= self.page.size.x * 0.95 && bounds.height() >= self.page.size.y * 0.95;
+        if r <= l || t <= b || !vector_artwork(&ops, covers_page) {
+            return self.walk(&ops, resources, matrix, bounds, path);
+        }
+        self.visited += ops.len();
+        ensure!(
+            self.visited <= 2_000_000,
+            "페이지의 이미지 명령이 너무 많습니다."
+        );
+        let w = corners[0].distance(corners[1]);
+        let h = corners[0].distance(corners[3]);
+        // Vector artwork has no pixel dimensions. Export at 144 DPI, capped on the long edge.
+        let scale = (4096. / w.max(h)).min(2.);
+        self.pictures.push(Picture {
+            image_id: None,
+            path: path.clone(),
+            corners,
+            clip,
+            pixels: [w, h].map(|n| (n * scale).ceil().max(1.) as u32),
+            form_box: Some([l, b, r, t]),
+        });
+        Ok(())
+    }
     fn walk(
         &mut self,
         ops: &[Operation],
@@ -218,40 +294,24 @@ impl Scan<'_, '_> {
                             .context("이미지 정보")?;
                         let pixels = dimensions(self.doc, image)?;
                         let corners = matrix.corners(self.page, 0., 0., 1., 1.);
+                        let image_id = (op.operator == "Do").then(|| {
+                            let name = op.operands.first()?.as_name().ok()?;
+                            let objects = forms::dict(self.doc, resources.get(b"XObject").ok()?)?;
+                            self.doc.dereference(objects.get(name).ok()?).ok()?.0
+                        }).flatten();
                         let pic = Picture {
+                            image_id,
                             pixels,
                             path: path.clone(),
                             corners,
                             clip,
+                            form_box: None,
                         };
                         if pic.bounds().is_positive() {
                             self.pictures.push(pic)
                         }
                     } else if let Some(form) = source.filter(|_| kind == Some(b"Form")) {
-                        let mut m = matrix;
-                        if let Ok(v) = form.dict.get(b"Matrix") {
-                            m = m.then(Transform::read(v.as_array()?)?)
-                        }
-                        let mut bounds = clip;
-                        if let Ok(v) = form.dict.get(b"BBox").and_then(Object::as_array) {
-                            if let [l, b, r, t] = v.as_slice() {
-                                let (x, y) = (l.as_float()?, b.as_float()?);
-                                bounds = clip.intersect(Rect::from_points(&m.corners(
-                                    self.page,
-                                    x,
-                                    y,
-                                    r.as_float()? - x,
-                                    t.as_float()? - y,
-                                )));
-                            }
-                        }
-                        self.walk(
-                            &operations(form.get_plain_content()?)?,
-                            scope(self.doc, form, resources),
-                            m,
-                            bounds,
-                            path,
-                        )?;
+                        self.walk_form(form, resources, matrix, clip, path)?;
                     }
                     path.pop();
                 }
@@ -293,6 +353,8 @@ fn isolated_image(mut d: Document, number: usize, picture: &Picture) -> Result<V
     }
     let op = ops.get(*last).context("이미지 위치")?;
     let mut local = Dictionary::new();
+    let [w, h] = picture.pixels.map(i64::from);
+    let mut placement = format!("q {w} 0 0 {h} 0 0 cm\n").into_bytes();
     if let Ok(colors) = resources.get(b"ColorSpace") {
         local.set("ColorSpace", colors.clone());
     }
@@ -301,18 +363,47 @@ fn isolated_image(mut d: Document, number: usize, picture: &Picture) -> Result<V
         let table = forms::dict(&d, resources.get(b"XObject")?).context("이미지 리소스")?;
         let value = table.get(name)?.clone();
         let source = target(&d, &resources, op).context("이미지")?;
-        ensure!(
-            dimensions(&d, source)? == picture.pixels,
-            "이미지가 변경되었습니다."
-        );
         let mut x = Dictionary::new();
-        x.set(name.to_vec(), value);
+        if let Some([l, b, r, t]) = picture.form_box {
+            ensure!(
+                source.dict.get(b"Subtype")?.as_name()? == b"Form",
+                "벡터 그림이 변경되었습니다."
+            );
+            // Its Matrix belongs to the placement on the page. Export the artwork
+            // in its own orientation, including Forms whose BBox starts away from (0,0).
+            let mut form = source.clone();
+            form.dict.remove(b"Matrix");
+            if !form.dict.has(b"Resources") {
+                form.dict.set("Resources", resources.clone());
+            }
+            let sx = w as f32 / (r - l);
+            let sy = h as f32 / (t - b);
+            placement = Content {
+                operations: [
+                    Operation::new("q", vec![]),
+                    Operation::new(
+                        "cm",
+                        [sx, 0., 0., sy, -sx * l, -sy * b]
+                            .map(Object::from)
+                            .to_vec(),
+                    ),
+                ],
+            }
+            .encode()?;
+            placement.push(b'\n');
+            x.set(name.to_vec(), d.add_object(form));
+        } else {
+            ensure!(
+                dimensions(&d, source)? == picture.pixels,
+                "이미지가 변경되었습니다."
+            );
+            x.set(name.to_vec(), value);
+        }
         local.set("XObject", x);
     } else {
         ensure!(op.operator == "BI", "이미지 위치가 변경되었습니다.");
     }
-    let [w, h] = picture.pixels.map(i64::from);
-    let mut bytes = format!("q {w} 0 0 {h} 0 0 cm\n").into_bytes();
+    let mut bytes = placement;
     bytes.extend(encoded(std::slice::from_ref(op))?);
     bytes.extend_from_slice(b"\nQ");
     let contents = d.add_object(Stream::new(Dictionary::new(), bytes));
@@ -368,11 +459,38 @@ fn rewrite(
     mut resources: Dictionary,
     path: &[usize],
     image: ObjectId,
+    form_box: Option<[f32; 4]>,
 ) -> Result<(Vec<u8>, Dictionary)> {
     let mut ops = operations(data)?;
     let (i, tail) = path.split_first().context("선택한 이미지")?;
     let op = ops.get_mut(*i).context("이미지 위치")?;
-    let child = if tail.is_empty() {
+    let child = if let ([], Some([l, b, r, t])) = (tail, form_box) {
+        let mut form = target(d, &resources, op)
+            .context("선택한 벡터 그림")?
+            .clone();
+        ensure!(
+            form.dict.get(b"Subtype")?.as_name()? == b"Form",
+            "벡터 그림이 변경되었습니다."
+        );
+        let draw = Content {
+            operations: [
+                Operation::new("q", vec![]),
+                Operation::new(
+                    "cm",
+                    [r - l, 0., 0., t - b, l, b].map(Object::from).to_vec(),
+                ),
+                Operation::new("Do", vec![Object::Name(b"Photo".to_vec())]),
+                Operation::new("Q", vec![]),
+            ],
+        }
+        .encode()?;
+        form.set_plain_content(draw);
+        let mut local = scope(d, &form, &resources).clone();
+        local.set("XObject", dictionary! {"Photo"=>image});
+        form.dict.set("Resources", local);
+        form.compress()?;
+        d.add_object(form)
+    } else if tail.is_empty() {
         ensure!(
             op.operator == "BI"
                 || target(d, &resources, op).is_some_and(|s| s
@@ -387,7 +505,7 @@ fn rewrite(
     } else {
         let mut form = target(d, &resources, op).context("이미지 양식")?.clone();
         let local = scope(d, &form, &resources).clone();
-        let (bytes, local) = rewrite(d, form.get_plain_content()?, local, tail, image)?;
+        let (bytes, local) = rewrite(d, form.get_plain_content()?, local, tail, image, form_box)?;
         form.set_plain_content(bytes);
         form.dict.set("Resources", local);
         form.compress()?;
@@ -418,7 +536,14 @@ pub fn replace(
     let data = d.get_page_content(id)?;
     let resources = forms::resources(&d, id)?;
     let image = pixels(&mut d, fill_frame(image, placement.size()))?;
-    let (data, resources) = rewrite(&mut d, data, resources, &placement.path, image)?;
+    let (data, resources) = rewrite(
+        &mut d,
+        data,
+        resources,
+        &placement.path,
+        image,
+        placement.form_box,
+    )?;
     let mut stream = Stream::new(Dictionary::new(), data);
     stream.compress()?;
     let contents = d.add_object(stream);

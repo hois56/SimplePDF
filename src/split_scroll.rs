@@ -288,5 +288,56 @@ pub fn verify_split_scroll() -> Result<()> {
         tabs[1].zoom == zoom && tabs[1].pan == pan,
         "Ctrl+휠 확대는 개별 적용"
     );
+    for (index, unit, delta) in [
+        (1, MouseWheelUnit::Line, vec2(0., -1.)),
+        (0, MouseWheelUnit::Point, vec2(0., 12.5)),
+        (1, MouseWheelUnit::Page, vec2(1., 0.)),
+    ] {
+        let before = [tabs[0].pan, tabs[1].pan];
+        let pages = [tabs[0].page, tabs[1].page];
+        let event = Event::MouseWheel {
+            unit,
+            delta,
+            modifiers: Modifiers::SHIFT,
+        };
+        run(
+            &mut tabs,
+            &mut full,
+            &mut ratio,
+            &mut sync,
+            &mut active,
+            vec![Event::PointerMoved(positions[index]), event],
+        );
+        let movement = tabs[index].pan - before[index];
+        ensure!(
+            movement.x.signum() == (delta.y + delta.x).signum()
+                && movement.x != 0.
+                && movement.y == 0.
+                && tabs[1 - index].pan == before[1 - index]
+                && [tabs[0].page, tabs[1].page] == pages,
+            "동시 스크롤 중 Shift+휠은 가리킨 PDF에서만 가로 이동"
+        );
+    }
+    tabs[1].change_zoom(1.);
+    let page = tabs[1].page;
+    run(
+        &mut tabs,
+        &mut full,
+        &mut ratio,
+        &mut sync,
+        &mut active,
+        vec![
+            Event::PointerMoved(rp),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: vec2(0., -4.),
+                modifiers: Modifiers::SHIFT,
+            },
+        ],
+    );
+    ensure!(
+        tabs[1].page == page && tabs[1].pan == Vec2::ZERO,
+        "너비가 화면에 맞는 PDF에서 Shift+휠로 페이지가 넘어감"
+    );
     Ok(())
 }

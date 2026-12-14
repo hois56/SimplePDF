@@ -19,9 +19,7 @@ impl TabLabel {
     fn from_tab(tab: &DocumentTab, detached: bool, split: bool) -> Self {
         let title = tab.title();
         let detail = tab
-            .doc
-            .as_ref()
-            .and_then(|s| s.path.as_ref())
+            .path()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| title.clone());
         Self {
@@ -167,7 +165,7 @@ impl App {
         let mut tab = self.tabs.remove(index);
         tab.drag = None;
         tab.cmd = None;
-        tab.surfaces.clear();
+        tab.release_page_textures();
         tab.refresh_editor_font = tab.edit.is_some();
         tab.edit_focus = tab.edit.is_some();
         if self.tabs.is_empty() {
@@ -203,10 +201,10 @@ impl App {
         let mut tab = float.tab;
         tab.drag = None;
         tab.cmd = None;
-        tab.surfaces.clear();
+        tab.release_page_textures();
         tab.refresh_editor_font = tab.edit.is_some();
         tab.edit_focus = tab.edit.is_some();
-        if self.tabs.is_empty() || (self.tabs.len() == 1 && self.tabs[0].doc.is_none()) {
+        if self.tabs.is_empty() || (self.tabs.len() == 1 && !self.tabs[0].occupied()) {
             self.tabs.clear();
             self.tabs.push(tab);
             self.active = 0;
@@ -285,7 +283,7 @@ impl App {
                         .dropped_files
                         .iter()
                         .filter_map(|f| f.path.as_ref())
-                        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")))
+                        .filter(|p| can_open_document(p))
                         .cloned()
                         .collect::<Vec<_>>()
                 }));

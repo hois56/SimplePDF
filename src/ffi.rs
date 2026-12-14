@@ -18,6 +18,28 @@ pub struct Writer {
     pub write: unsafe extern "C" fn(*mut Writer, *const u8, u32) -> i32,
     pub sink: *mut c_void,
 }
+#[repr(C)]
+pub struct RenderPause {
+    pub version: i32,
+    pub should_pause: unsafe extern "C" fn(*mut RenderPause) -> i32,
+    pub user: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct SizeF {
+    pub width: f32,
+    pub height: f32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct RectF {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
 
 #[link(name = "pdfium", kind = "raw-dylib")]
 extern "system" {
@@ -28,7 +50,9 @@ extern "system" {
     pub fn FPDF_CloseDocument(doc: H);
     pub fn FPDF_GetDocPermissions(doc: H) -> u32;
     pub fn FPDF_GetSecurityHandlerRevision(doc: H) -> i32;
+    pub fn FPDF_GetSignatureCount(doc: H) -> i32;
     pub fn FPDF_GetPageCount(doc: H) -> i32;
+    pub fn FPDF_GetPageSizeByIndexF(doc: H, index: i32, size: *mut SizeF) -> i32;
     pub fn FPDF_LoadPage(doc: H, index: i32) -> H;
     pub fn FPDF_ClosePage(page: H);
     pub fn FPDF_GetPageWidthF(page: H) -> f32;
@@ -69,6 +93,19 @@ extern "system" {
         rotate: i32,
         flags: i32,
     );
+    pub fn FPDF_RenderPageBitmap_Start(
+        bmp: H,
+        page: H,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        rotate: i32,
+        flags: i32,
+        pause: *mut RenderPause,
+    ) -> i32;
+    pub fn FPDF_RenderPage_Continue(page: H, pause: *mut RenderPause) -> i32;
+    pub fn FPDF_RenderPage_Close(page: H);
     pub fn FPDF_SaveAsCopy(doc: H, writer: *mut Writer, flags: u32) -> i32;
     pub fn FPDF_ImportPagesByIndex(dst: H, src: H, indices: *const i32, count: u32, at: i32)
         -> i32;
@@ -111,6 +148,8 @@ extern "system" {
     pub fn FPDFText_ClosePage(text: H);
     pub fn FPDFText_CountChars(text: H) -> i32;
     pub fn FPDFText_GetUnicode(text: H, index: i32) -> u32;
+    pub fn FPDFText_GetTextObject(text: H, index: i32) -> H;
+    pub fn FPDFText_GetCharOrigin(text: H, index: i32, x: *mut f64, y: *mut f64) -> i32;
     pub fn FPDFText_GetCharBox(
         text: H,
         index: i32,
@@ -150,6 +189,8 @@ extern "system" {
         z: *mut f32,
     ) -> i32;
     pub fn FPDFLink_GetLinkAtPoint(page: H, x: f64, y: f64) -> H;
+    pub fn FPDFLink_Enumerate(page: H, start_pos: *mut i32, link_annot: *mut H) -> i32;
+    pub fn FPDFLink_GetAnnotRect(link_annot: H, rect: *mut RectF) -> i32;
     pub fn FPDFLink_GetDest(doc: H, link: H) -> H;
     pub fn FPDFLink_GetAction(link: H) -> H;
     pub fn FPDF_GetPageLabel(doc: H, page: i32, buf: *mut u16, size: u32) -> u32;

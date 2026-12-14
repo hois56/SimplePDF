@@ -38,7 +38,6 @@ pub fn verify_window_workspace() -> Result<()> {
         Some(Rect::from_min_size(pos2(35., 35.), vec2(200., 40.))),
     )?;
     app.tabs[1].edit.as_mut().unwrap().text = "분리할 미저장 편집".into();
-    app.tabs[1].update_preview();
     let target = Rect::from_min_size(pos2(200., 50.), vec2(400., 35.));
     app.drop_tab(DragSource::Main(b), target.center(), target, 1., &ctx)?;
     ensure!(app.floating.is_empty(), "탭 줄 안 드롭은 분리하지 않음");
@@ -71,7 +70,16 @@ pub fn verify_window_workspace() -> Result<()> {
     );
     let right = app.active;
     app.start_split(0, right, &ctx)?;
-    let _ = tick(&mut app, vec![]);
+    let wait_until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let _ = tick(&mut app, vec![]);
+        if (!app.tabs[0].surfaces.is_empty() && !app.tabs[right].surfaces.is_empty())
+            || Instant::now() >= wait_until
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     ensure!(
         app.split == Some([a, b])
             && app.tabs[0].view.is_positive()

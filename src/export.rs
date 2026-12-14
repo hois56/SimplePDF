@@ -394,16 +394,21 @@ pub fn image_pages(doc: &Document, pages: &[usize], dir: &Path, jpeg: bool) -> R
     Ok(())
 }
 pub const OFFICE_EXTENSIONS: &[&str] = &[
-    "doc", "docx", "rtf", "odt", "ppt", "pptx", "xls", "xlsx", "xlsm", "csv",
+    "doc", "docx", "rtf", "odt", "ppt", "pptx", "xls", "xlsx", "xlsm", "csv", "hwpx",
 ];
 
 fn office_pdf(source: &Path) -> Result<Vec<u8>> {
     use std::os::windows::process::CommandExt;
+    if crate::hwpx::is_hwpx(source) {
+        let bytes = crate::hwpx::to_pdf(source)?;
+        Document::open(bytes.clone(), "")?;
+        return Ok(bytes);
+    }
     ensure!(
         source.extension().is_some_and(|ext| OFFICE_EXTENSIONS
             .iter()
             .any(|e| ext.eq_ignore_ascii_case(e))),
-        "Word, PowerPoint 또는 Excel 문서를 선택해 주세요."
+        "HWPX, Word, PowerPoint 또는 Excel 문서를 선택해 주세요."
     );
     ensure!(source.is_file(), "원본 문서를 찾을 수 없습니다.");
     let script = include_str!("../office_convert.ps1");

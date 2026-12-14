@@ -1,10 +1,10 @@
-﻿#ifndef PayloadDir
+#ifndef PayloadDir
   #error PayloadDir is required
 #endif
 #ifndef ProjectDir
   #error ProjectDir is required
 #endif
-#define AppVersion "1.1.2"
+#define AppVersion "1.1.19"
 
 [Setup]
 AppId={{6F40E14D-6239-463D-9006-D027C4FF2139}
@@ -63,7 +63,7 @@ Root: HKCU; Subkey: "{#OfficeVerb(OfficeFormats[OfficeIndex])}"; ValueType: stri
 Root: HKCU; Subkey: "{#OfficeVerb(OfficeFormats[OfficeIndex])}"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
 Root: HKCU; Subkey: "{#OfficeVerb(OfficeFormats[OfficeIndex])}\command"; ValueType: string; ValueData: """{app}\SimplePDF.exe"" --to-pdf ""%1"""
 #endsub
-#dim OfficeFormats[10] {"doc", "docx", "rtf", "odt", "ppt", "pptx", "xls", "xlsx", "xlsm", "csv"}
+#dim OfficeFormats[11] {"doc", "docx", "rtf", "odt", "ppt", "pptx", "xls", "xlsx", "xlsm", "csv", "hwpx"}
 #define OfficeIndex
 #for {OfficeIndex = 0; OfficeIndex < DimOf(OfficeFormats); OfficeIndex++} RegisterOfficeVerb
 
@@ -74,8 +74,12 @@ Root: HKCU; Subkey: "Software\Classes\SimplePDF.PDF\Application"; ValueType: str
 Root: HKCU; Subkey: "Software\Classes\SimplePDF.PDF\Application"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "PDF 보기 및 편집"
 Root: HKCU; Subkey: "Software\Classes\SimplePDF.PDF\Application"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\SimplePDF.exe,0"
 Root: HKCU; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: string; ValueName: "SimplePDF.PDF"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\SimplePDF.HWPX"; ValueType: string; ValueData: "한글 HWPX 문서"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SimplePDF.HWPX\shell\open\command"; ValueType: string; ValueData: """{app}\SimplePDF.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\.hwpx\OpenWithProgids"; ValueType: string; ValueName: "SimplePDF.HWPX"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Classes\Applications\SimplePDF.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "SimplePDF"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Applications\SimplePDF.exe\SupportedTypes"; ValueType: string; ValueName: ".pdf"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\SimplePDF.exe\SupportedTypes"; ValueType: string; ValueName: ".hwpx"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\Applications\SimplePDF.exe\DefaultIcon"; ValueType: string; ValueData: """{app}\SimplePDF.exe"",0"
 Root: HKCU; Subkey: "Software\Classes\Applications\SimplePDF.exe\shell\open\command"; ValueType: string; ValueData: """{app}\SimplePDF.exe"" ""%1"""
 Root: HKCU; Subkey: "Software\SimplePDF"; Flags: uninsdeletekeyifempty
@@ -83,6 +87,7 @@ Root: HKCU; Subkey: "Software\SimplePDF\Capabilities"; ValueType: string; ValueN
 Root: HKCU; Subkey: "Software\SimplePDF\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "PDF 보기 및 편집"
 Root: HKCU; Subkey: "Software\SimplePDF\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\SimplePDF.exe,0"
 Root: HKCU; Subkey: "Software\SimplePDF\Capabilities\FileAssociations"; ValueType: string; ValueName: ".pdf"; ValueData: "SimplePDF.PDF"
+Root: HKCU; Subkey: "Software\SimplePDF\Capabilities\FileAssociations"; ValueType: string; ValueName: ".hwpx"; ValueData: "SimplePDF.HWPX"
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "SimplePDF"; ValueData: "Software\SimplePDF\Capabilities"; Flags: uninsdeletevalue
 
 ; Keep previous Windows UserChoice ProgIDs working after the executable rename.

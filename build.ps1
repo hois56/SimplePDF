@@ -67,6 +67,10 @@ try {
         if ($dep.name -eq 'epaint_default_fonts') {
             $files += @(Get-ChildItem -LiteralPath (Join-Path $crate 'fonts') -File -Recurse | Where-Object { $_.Extension -in '.txt','.md' })
         }
+        if ($dep.name -eq 'rhwp') {
+            $files += Get-Item -LiteralPath (Join-Path $crate 'THIRD_PARTY_LICENSES.md')
+            $files += @(Get-ChildItem -LiteralPath (Join-Path $crate 'assets/fonts') -File -Recurse | Where-Object { $_.Extension -in '.txt','.md' })
+        }
         foreach ($item in $files) {
             $dest = Join-Path $target ($item.FullName.Substring($crate.Length+1))
             New-Item -ItemType Directory -Force (Split-Path -Parent $dest) | Out-Null

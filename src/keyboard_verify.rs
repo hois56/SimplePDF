@@ -43,6 +43,19 @@ pub fn verify_keyboard_navigation() -> Result<()> {
     let c = Modifiers::CTRL | Modifiers::COMMAND;
     let s = Modifiers::SHIFT;
     send(&mut app, &[]);
+    send(&mut app, &[(Key::D, c | s)]);
+    ensure!(
+        matches!(app.tabs[0].prompt, Some(Prompt::Security)),
+        "문서 보안 단축키"
+    );
+    send(&mut app, &[(Key::Escape, n)]);
+    ensure!(app.tabs[0].prompt.is_none(), "문서 보안 취소");
+    send(&mut app, &[(Key::D, c)]);
+    ensure!(
+        matches!(app.tabs[0].prompt, Some(Prompt::Bookmark(_))),
+        "기존 책갈피 단축키 유지"
+    );
+    send(&mut app, &[(Key::Escape, n)]);
     for (key, mods, expected) in [
         (Key::PageDown, n, 1),
         (Key::PageDown, n, 2),

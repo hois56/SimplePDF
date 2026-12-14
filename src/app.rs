@@ -14,6 +14,10 @@ use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
+pub(crate) const TOOLBAR_HEIGHT: f32 = 40.;
+pub(crate) const OUTLINE_WIDTH: f32 = 176.;
+const VERSION_LABEL: &str = concat!("SimplePDF ", env!("CARGO_PKG_VERSION"));
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     View,
@@ -38,6 +42,7 @@ impl Mode {
 #[derive(Clone)]
 enum Cmd {
     Open,
+    HwpxToPdf,
     Unlock(PathBuf, String),
     SelectTab(usize),
     DetachTab(usize),
@@ -49,9 +54,13 @@ enum Cmd {
     CloseCurrent,
     New,
     Save,
+    Print,
+    Security,
     Undo,
     Redo,
     Merge,
+    AddPages,
+    ExtractPages,
     Rotate,
     Move(isize),
     Delete,
@@ -72,6 +81,8 @@ enum Cmd {
 }
 enum Prompt {
     Password(PathBuf),
+    Security,
+    OwnerPassword,
     Pages(&'static str),
     Bookmark(Option<usize>),
     Rename(usize),
@@ -105,10 +116,17 @@ impl Default for Find {
         }
     }
 }
+pub(crate) struct DetailTile {
+    pub texture: TextureHandle,
+    pub full: [usize; 2],
+    pub uv: Rect,
+}
+
 struct DocumentTab {
     id: u64,
     chosen_bookmark: Option<usize>,
     doc: Option<Session>,
+    hwpx: Option<crate::hwpx_editor::Editor>,
     page: usize,
     page_text: String,
     spread: bool,
@@ -119,18 +137,37 @@ struct DocumentTab {
     width_fit: bool,
     pan: Vec2,
     view: Rect,
+    last_window_pos: Option<Pos2>,
     content: Vec2,
     scale: f32,
     quality: Instant,
     wheel_fraction: f64,
+    page_count: usize,
     page_sizes: HashMap<usize, Vec2>,
+    previews: HashMap<usize, TextureHandle>,
+    fit_upload: Option<TextureHandle>,
+    ahead: HashMap<usize, std::sync::Arc<ColorImage>>,
+    ahead_bounds: [usize; 2],
+    last_row: usize,
+    row_stride: isize,
+    display_cover: Option<std::sync::Arc<Vec<u8>>>,
     surfaces: HashMap<usize, TextureHandle>,
+    surface_order: Vec<usize>,
+    previous_surfaces: HashMap<usize, TextureHandle>,
+    detail_tiles: HashMap<usize, DetailTile>,
+    last_detail: Option<(usize, DetailTile)>,
+    render_worker: Option<crate::render_worker::RenderWorker>,
+    opening_preview: bool,
+    hover_link: Option<(usize, Pos2, Option<Destination>)>,
+    page_links: HashMap<usize, Vec<(Rect, Destination)>>,
     layouts: HashMap<usize, Layout>,
     toc: HashMap<usize, Vec<(Rect, Destination)>>,
     edit: Option<Edit>,
+    inline_lines: Vec<InlineLine>,
+    edit_preview: Option<EditPreview>,
     edit_focus: bool,
-    preview: Option<Document>,
-    edit_error: String,
+    paragraph: Option<InlineParagraph>,
+    composing: bool,
     drag: Option<(usize, Pos2)>,
     selection: Option<TextSelection>,
     ocr: Option<OcrDrag>,
@@ -141,11 +178,10 @@ struct DocumentTab {
     font_query: String,
     font_picker: bool,
     font_cursor: usize,
-    original_editor_font: Option<std::sync::Arc<FontData>>,
     pictures: HashMap<usize, Result<Vec<crate::pictures::Picture>, String>>,
     picture_source: Option<lopdf::Document>,
     picture_menu: Option<(usize, usize, crate::pictures::Picture)>,
-    edit_base: Option<Vec<u8>>,
+    edit_base: Option<std::sync::Arc<Vec<u8>>>,
     base_fonts: FontDefinitions,
     editor_font: Option<std::sync::Arc<FontData>>,
     refresh_editor_font: bool,
@@ -153,6 +189,8 @@ struct DocumentTab {
     find: Find,
     collapsed: HashSet<usize>,
     prompt: Option<Prompt>,
+    page_panel: Option<crate::page_panel::PagePanel>,
+    print_preview: Option<crate::print_ui::PrintPreview>,
     input: String,
     focus_prompt: bool,
     error: String,
@@ -196,6 +234,7 @@ impl DocumentTab {
             id,
             chosen_bookmark: None,
             doc: None,
+            hwpx: None,
             page: 0,
             page_text: "1".into(),
             spread: false,
@@ -206,18 +245,37 @@ impl DocumentTab {
             width_fit: false,
             pan: Vec2::ZERO,
             view: Rect::NOTHING,
+            last_window_pos: None,
             content: Vec2::ZERO,
             scale: 1.,
             quality: Instant::now(),
             wheel_fraction: 0.,
+            page_count: 0,
             page_sizes: HashMap::new(),
+            previews: Default::default(),
+            fit_upload: None,
+            ahead: Default::default(),
+            ahead_bounds: [0; 2],
+            last_row: 0,
+            row_stride: 1,
+            display_cover: None,
             surfaces: Default::default(),
+            surface_order: Vec::new(),
+            previous_surfaces: Default::default(),
+            detail_tiles: Default::default(),
+            last_detail: None,
+            render_worker: None,
+            opening_preview: false,
+            hover_link: None,
+            page_links: HashMap::new(),
             layouts: Default::default(),
             toc: Default::default(),
             edit: None,
+            inline_lines: Vec::new(),
+            edit_preview: None,
             edit_focus: false,
-            preview: None,
-            edit_error: String::new(),
+            paragraph: None,
+            composing: false,
             drag: None,
             selection: None,
             ocr: None,
@@ -228,7 +286,6 @@ impl DocumentTab {
             font_query: String::new(),
             font_picker: false,
             font_cursor: 0,
-            original_editor_font: None,
             pictures: HashMap::new(),
             picture_source: None,
             picture_menu: None,
@@ -240,6 +297,8 @@ impl DocumentTab {
             find: Default::default(),
             collapsed: Default::default(),
             prompt: None,
+            page_panel: None,
+            print_preview: None,
             input: String::new(),
             focus_prompt: false,
             error: String::new(),
@@ -249,6 +308,14 @@ impl DocumentTab {
         }
     }
     fn title(&self) -> String {
+        if let Some(h) = &self.hwpx {
+            let name = h.path.file_name().unwrap_or_default().to_string_lossy();
+            return if h.dirty() {
+                format!("{name} *")
+            } else {
+                name.into_owned()
+            };
+        }
         self.doc
             .as_ref()
             .map(|s| {
@@ -269,14 +336,76 @@ impl DocumentTab {
     fn session(&self) -> Result<&Session> {
         self.doc.as_ref().context("PDF를 먼저 열어 주세요.")
     }
+    fn path(&self) -> Option<&PathBuf> {
+        self.hwpx
+            .as_ref()
+            .map(|h| &h.path)
+            .or_else(|| self.doc.as_ref()?.path.as_ref())
+    }
+    fn occupied(&self) -> bool {
+        self.doc.is_some() || self.hwpx.is_some()
+    }
+    fn dirty(&self) -> bool {
+        self.hwpx.as_ref().is_some_and(|h| h.dirty())
+            || self.doc.as_ref().is_some_and(Session::dirty)
+    }
     fn count(&self) -> usize {
-        self.doc.as_ref().map(|s| s.doc.count()).unwrap_or(0)
+        if let Some(h) = &self.hwpx {
+            return h.core.page_count() as usize;
+        }
+        self.page_count
+    }
+    fn discard_ahead(&mut self) {
+        self.fit_upload = None;
+        let old = std::mem::take(&mut self.ahead);
+        // Returning hundreds of MB of page buffers to Windows can stall tab
+        // switches and resize. No egui handles or PDF objects cross threads here.
+        if old.values().map(|i| i.pixels.len() * 4).sum::<usize>() >= 32 << 20 {
+            let _ = std::thread::Builder::new()
+                .name("simplepdf-release".into())
+                .spawn(move || drop(old));
+        }
+    }
+
+    fn suspend_view(&mut self) {
+        self.render_worker = None;
+        self.discard_ahead();
+        self.surface_order.retain(|p| *p == self.page);
+        self.surfaces.retain(|&p, _| p == self.page);
+        self.previews.retain(|&p, _| p == self.page);
+        self.detail_tiles.retain(|&p, _| p == self.page);
+        self.previous_surfaces.clear();
+        self.last_detail = None;
+    }
+
+    fn release_page_textures(&mut self) {
+        self.previews.clear();
+        self.discard_ahead();
+        self.surfaces.clear();
+        self.surface_order.clear();
+        self.previous_surfaces.clear();
+        self.detail_tiles.clear();
+        self.last_detail = None;
+        if let Some(worker) = &self.render_worker {
+            worker.clear_plan();
+        }
+        if let Some(s) = &self.doc {
+            s.doc.clear_screen_page_cache();
+        }
+        self.edit_preview = None;
     }
     fn invalidate(&mut self) {
         self.wheel_fraction = 0.;
         self.pending_dest = None;
+        self.render_worker = None;
+        self.display_cover = None;
+        self.row_stride = 1;
+        self.last_row = 0;
+        self.release_page_textures();
         self.page_sizes.clear();
-        self.surfaces.clear();
+        self.page_count = self.doc.as_ref().map_or(0, |s| s.doc.count());
+        self.hover_link = None;
+        self.page_links.clear();
         self.layouts.clear();
         self.selection = None;
         self.toc.clear();
@@ -287,11 +416,12 @@ impl DocumentTab {
         self.picture_source = None;
         self.picture_menu = None;
         self.font_picker = false;
-        self.original_editor_font = None;
-        self.preview = None;
+        self.paragraph = None;
+        self.inline_lines.clear();
+        self.edit_preview = None;
+        self.composing = false;
         self.edit_base = None;
         self.edit = None;
-        self.edit_error.clear();
         self.collapsed.clear();
         self.chosen_bookmark = None;
         self.find.scan = 0;
@@ -314,12 +444,17 @@ impl DocumentTab {
         self.invalidate();
     }
     fn save(&mut self) -> Result<bool> {
+        if let Some(h) = &mut self.hwpx {
+            return h.save(false);
+        }
         self.commit()?;
         let s = self.session()?;
         let name = s
             .path
             .as_ref()
-            .and_then(|p| p.file_name())
+            .map(|p| p.with_extension("pdf"))
+            .as_deref()
+            .and_then(Path::file_name)
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "문서.pdf".into());
         let name = if self.blur_applied && !name.to_lowercase().ends_with(" - 블러.pdf") {
@@ -345,7 +480,7 @@ impl DocumentTab {
     }
     fn leave(&mut self) -> Result<bool> {
         self.commit()?;
-        if !self.doc.as_ref().is_some_and(Session::dirty) {
+        if !self.dirty() {
             return Ok(true);
         }
         // Headless verification must never wait for a native Save prompt.
@@ -368,6 +503,10 @@ impl DocumentTab {
             MessageDialogResult::No => Ok(true),
             _ => Ok(false),
         }
+    }
+    fn cancel_prompt(&mut self) {
+        self.prompt = None;
+        self.input = String::new();
     }
     fn ask(&mut self, p: Prompt, s: &str) {
         self.prompt = Some(p);
@@ -392,58 +531,73 @@ impl DocumentTab {
                     edit.style.font.is_some()
                         || edit.style.size != first.size
                         || edit.style.rgb != first.rgb
-                        || !edit
-                            .text
-                            .chars()
-                            .eq(edit.runs.iter().flat_map(|r| r.text.chars()))
+                        || self.paragraph.as_ref().map_or_else(
+                            || edit.text != original_text(&edit.runs),
+                            |paragraph| edit.text != paragraph.original,
+                        )
                 }
             })
     }
     fn commit(&mut self) -> Result<()> {
+        if let Some(h) = &mut self.hwpx {
+            return h.finish();
+        }
         if let Some(edit) = &self.edit {
             if !self.has_pending_edit() {
                 self.cancel_edit();
                 return Ok(());
             }
+            let physical = self.physical_edit(edit);
             self.doc
                 .as_mut()
                 .context("문서")?
-                .edit(edit, self.edit_base.as_deref())?;
-            self.invalidate();
+                .edit(&physical, self.edit_base.as_ref())?;
+            let page = physical.page;
+            self.cancel_edit();
+            self.previews.remove(&page);
+            self.ahead.remove(&page);
+            self.surfaces.remove(&page);
+            self.surface_order.retain(|p| *p != page);
+            self.previous_surfaces.remove(&page);
+            self.detail_tiles.remove(&page);
+            self.last_detail = None;
+            if page == 0 { self.display_cover = None; }
+            self.render_worker = None;
+            if let Some(s) = &self.doc {
+                s.doc.clear_screen_page_cache();
+            }
+            self.hover_link = None;
+            self.page_links.remove(&page);
+            self.layouts.remove(&page);
+            self.toc.remove(&page);
+            self.ocr_empty.remove(&page);
+            self.pictures.remove(&page);
+            self.picture_source = None;
+            self.picture_menu = None;
+            self.selection = None;
+            self.drag = None;
+            self.ocr = None;
+            self.find.scan = 0;
+            self.find.found.clear();
+            self.find.active = 0;
         }
         Ok(())
     }
+    fn physical_edit(&self, edit: &Edit) -> Edit {
+        let mut physical = edit.clone();
+        if let Some(paragraph) = &self.paragraph {
+            physical.text = paragraph.pdf_text(&edit.text, edit.style.size / edit.runs[0].size);
+        }
+        physical
+    }
     fn cancel_edit(&mut self) {
         self.font_picker = false;
-        self.original_editor_font = None;
         self.edit = None;
-        self.preview = None;
+        self.edit_preview = None;
+        self.inline_lines.clear();
+        self.paragraph = None;
+        self.composing = false;
         self.edit_base = None;
-        self.surfaces.clear();
-        self.edit_error.clear();
-    }
-    fn update_preview(&mut self) {
-        let Some(edit) = &self.edit else { return };
-        let s = self.doc.as_ref().unwrap();
-        let res = (|| -> Result<Document> {
-            let d = Document::open(
-                self.edit_base
-                    .as_deref()
-                    .unwrap_or_else(|| s.bytes())
-                    .to_vec(),
-                &s.password,
-            )?;
-            d.page(edit.page)?.edit(edit)?;
-            Ok(d)
-        })();
-        match res {
-            Ok(d) => {
-                self.preview = Some(d);
-                self.edit_error.clear();
-                self.surfaces.remove(&edit.page);
-            }
-            Err(e) => self.edit_error = e.to_string(),
-        }
     }
     fn go(&mut self, page: usize) -> Result<()> {
         self.ocr = None;
@@ -451,6 +605,9 @@ impl DocumentTab {
         self.commit()?;
         self.selection = None;
         self.page = page.min(self.count().saturating_sub(1));
+        if let Some(editor) = &mut self.hwpx {
+            editor.scroll_to_page(self.page);
+        }
         self.page_text = (self.page + 1).to_string();
         self.pan = Vec2::ZERO;
         self.wheel_fraction = 0.;
@@ -472,7 +629,7 @@ impl DocumentTab {
         self.width_fit = false;
         self.zoom = next.clamp(0.15, 12.);
         self.pan *= self.zoom / old;
-        self.quality = Instant::now() + Duration::from_millis(120);
+        self.quality = Instant::now() + Duration::from_millis(12);
     }
     fn choose_mode(&mut self, m: Mode) -> Result<()> {
         self.commit()?;
@@ -507,6 +664,7 @@ impl DocumentTab {
         let page = self.page;
         match cmd {
             Cmd::Open
+            | Cmd::HwpxToPdf
             | Cmd::New
             | Cmd::Unlock(..)
             | Cmd::SelectTab(_)
@@ -519,6 +677,17 @@ impl DocumentTab {
             | Cmd::CloseCurrent => self.cmd = Some(cmd),
             Cmd::Save => {
                 self.save()?;
+            }
+            Cmd::Print => {
+                self.commit()?;
+                self.print_preview = Some(crate::print_ui::PrintPreview::new(
+                    &self.session()?.doc,
+                    self.page,
+                )?);
+            }
+            Cmd::Security => {
+                self.session()?;
+                self.ask(Prompt::Security, "");
             }
             Cmd::Undo | Cmd::Redo => {
                 self.cancel_edit();
@@ -546,21 +715,31 @@ impl DocumentTab {
                     self.apply(|d| d.delete(page))?;
                 }
             }
-            Cmd::Merge => {
-                self.session()?;
-                if let Some(paths) = rfd::FileDialog::new()
-                    .add_filter("PDF", &["pdf"])
-                    .pick_files()
-                {
-                    self.apply(|d| {
-                        for path in paths {
-                            let other = Document::open(std::fs::read(path)?, "")?;
-                            ensure!(other.extractable(), "페이지 추출 권한이 필요합니다.");
-                            d.import(&other, &(0..other.count()).collect::<Vec<_>>())?;
-                        }
-                        Ok(())
-                    })?;
+            Cmd::Merge | Cmd::AddPages | Cmd::ExtractPages => {
+                self.commit()?;
+                let s = self.session()?;
+                let op = match cmd {
+                    Cmd::AddPages => {
+                        ensure!(s.doc.editable(), "이 문서는 편집 권한이 제한되어 있습니다.");
+                        ensure!(s.doc.unsigned(), "전자서명된 문서는 원본을 수정할 수 없습니다. 병합 PDF로 따로 저장하세요.");
+                        crate::page_panel::Operation::Add
+                    }
+                    Cmd::ExtractPages => crate::page_panel::Operation::Extract,
+                    _ => crate::page_panel::Operation::Merge,
+                };
+                if !matches!(op, crate::page_panel::Operation::Add) {
+                    ensure!(
+                        s.doc.extractable(),
+                        "이 문서는 페이지 추출 권한이 제한되어 있습니다."
+                    );
                 }
+                let title = s
+                    .path
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "새 문서".into());
+                self.page_panel = Some(crate::page_panel::PagePanel::new(op, self.page, title));
             }
             Cmd::Export(kind) => {
                 self.commit()?;
@@ -645,7 +824,7 @@ impl DocumentTab {
                 if let Some(src) = rfd::FileDialog::new()
                     .set_title("PDF로 변환할 문서 선택")
                     .add_filter(
-                        "Word · PowerPoint · Excel",
+                        "한글(HWPX) · Word · PowerPoint · Excel",
                         crate::export::OFFICE_EXTENSIONS,
                     )
                     .pick_file()
@@ -690,15 +869,21 @@ impl DocumentTab {
                 self.wheel_fraction = 0.;
                 self.spread = !self.spread;
                 self.pan = Vec2::ZERO;
-                self.surfaces.clear();
+                self.release_page_textures();
             }
             Cmd::Fit => {
+                if let Some(editor) = &mut self.hwpx {
+                    editor.continuous = false;
+                }
                 self.wheel_fraction = 0.;
                 self.zoom = 1.;
                 self.width_fit = false;
                 self.pan = Vec2::ZERO;
             }
             Cmd::Width => {
+                if let Some(editor) = &mut self.hwpx {
+                    editor.continuous = false;
+                }
                 self.wheel_fraction = 0.;
                 self.width_fit = true;
                 self.pan = Vec2::ZERO;
@@ -778,6 +963,13 @@ impl DocumentTab {
         let input = std::mem::take(&mut self.input);
         match p {
             Prompt::Password(path) => self.cmd = Some(Cmd::Unlock(path, input)),
+            Prompt::Security => self.ask(Prompt::OwnerPassword, ""),
+            Prompt::OwnerPassword => {
+                if let Err(err) = self.save_without_security(&input) {
+                    self.ask(Prompt::OwnerPassword, "");
+                    return Err(err);
+                }
+            }
             Prompt::Pages(kind) => self.export(kind, &input)?,
             Prompt::Bookmark(parent) => {
                 self.commit()?;
@@ -800,6 +992,28 @@ impl DocumentTab {
         }
         Ok(())
     }
+    fn save_without_security(&mut self, password: &str) -> Result<()> {
+        self.commit()?;
+        let session = self.session()?;
+        let source = session.path.as_deref();
+        let bytes = crate::security::unprotected_copy(session.bytes(), &session.doc, password)?;
+        let stem = source
+            .and_then(Path::file_stem)
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_else(|| "문서".into());
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("보안 없는 PDF 사본 저장")
+            .add_filter("PDF", &["pdf"])
+            .set_file_name(format!("{stem} - 보안 없음.pdf"));
+        if let Some(parent) = source.and_then(Path::parent) {
+            dialog = dialog.set_directory(parent);
+        }
+        if let Some(path) = dialog.save_file() {
+            crate::security::save_new_copy(&path, &bytes)?;
+            self.error = "보안 없는 PDF 사본을 저장했습니다. 원본은 변경하지 않았습니다.".into();
+        }
+        Ok(())
+    }
     fn menu(&mut self, ui: &mut Ui) {
         for (name, cmd) in [
             ("열기   Ctrl+O", Cmd::Open),
@@ -811,10 +1025,15 @@ impl DocumentTab {
         ] {
             self.menu_item(ui, name, cmd)
         }
+        ui.add_enabled_ui(self.doc.is_some(), |ui| {
+            self.menu_item(ui, "인쇄   Ctrl+P", Cmd::Print);
+            self.menu_item(ui, "문서 보안   Ctrl+Shift+D", Cmd::Security);
+        });
         ui.menu_button("페이지", |ui| {
             for (n, c) in [
-                ("PDF 추가·병합", Cmd::Merge),
-                ("페이지 추출", Cmd::Export("pdf")),
+                ("PDF 페이지 추가…", Cmd::AddPages),
+                ("PDF 파일 병합…", Cmd::Merge),
+                ("페이지 추출…", Cmd::ExtractPages),
                 ("시계 방향 회전", Cmd::Rotate),
                 ("앞으로 이동", Cmd::Move(-1)),
                 ("뒤로 이동", Cmd::Move(1)),
@@ -830,7 +1049,7 @@ impl DocumentTab {
                 ("PDF → PNG", Cmd::Export("png")),
                 ("PDF → JPG", Cmd::Export("jpg")),
                 ("이미지 → PDF", Cmd::Images),
-                ("Word · PowerPoint · Excel → PDF", Cmd::Office),
+                ("한글(HWPX) · Word · PowerPoint · Excel → PDF", Cmd::Office),
             ] {
                 self.menu_item(ui, n, c)
             }
@@ -849,7 +1068,7 @@ impl DocumentTab {
     }
     fn toolbar(&mut self, ctx: &egui::Context, titles: &[TabLabel], active: usize) {
         TopBottomPanel::top("bar")
-            .exact_height(40.)
+            .exact_height(TOOLBAR_HEIGHT)
             .frame(
                 Frame::NONE
                     .fill(Color32::from_rgb(252, 252, 253))
@@ -859,7 +1078,48 @@ impl DocumentTab {
                 let r = ui.max_rect();
                 let left = ui
                     .horizontal_centered(|ui| {
-                        ui.menu_button("☰", |ui| self.menu(ui));
+                        if let Some(h) = &mut self.hwpx {
+                            ui.menu_button("☰", |ui| {
+                                if ui.button("열기   Ctrl+O").clicked() {
+                                    self.cmd = Some(Cmd::Open);
+                                    ui.close_menu();
+                                }
+                                if ui.button("다른 이름으로 저장   Ctrl+Shift+S").clicked()
+                                {
+                                    ui.close_menu();
+                                    if let Err(e) = h.save(true) {
+                                        self.error = e.to_string();
+                                    }
+                                }
+                                if ui.button("PDF로 저장").clicked() {
+                                    ui.close_menu();
+                                    if let Err(e) = h.export_pdf() {
+                                        self.error = e.to_string();
+                                    }
+                                }
+                                if ui.button("PDF 도구로 열기").clicked() {
+                                    ui.close_menu();
+                                    self.cmd = Some(Cmd::HwpxToPdf);
+                                }
+                                ui.separator();
+                                ui.label(VERSION_LABEL);
+                            });
+                            if icon(ui, "open", "열기 · Ctrl+O", false).clicked() {
+                                self.cmd = Some(Cmd::Open);
+                            }
+                            if icon(ui, "save", "한글 문서 저장 · Ctrl+S", false).clicked() {
+                                self.cmd = Some(Cmd::Save);
+                            }
+                            if let Err(e) = h.tools(ui) {
+                                self.error = e.to_string();
+                            }
+                            return ui.min_rect().right();
+                        }
+                        ui.menu_button("☰", |ui| {
+                            self.menu(ui);
+                            ui.separator();
+                            ui.label(VERSION_LABEL);
+                        });
                         if icon(
                             ui,
                             "book",
@@ -923,14 +1183,18 @@ impl DocumentTab {
                             ctx.send_viewport_cmd(ViewportCommand::Minimized(true))
                         }
                         ui.add_space(5.);
-                        if icon(ui, "spread", "두 페이지 · Ctrl+2", self.spread).clicked() {
+                        if self.hwpx.is_none()
+                            && icon(ui, "spread", "두 페이지 · Ctrl+2", self.spread).clicked()
+                        {
                             self.cmd = Some(Cmd::Spread)
                         }
                         if icon(
                             ui,
                             "fit",
                             "페이지 맞춤 · Ctrl+9",
-                            !self.width_fit && self.zoom == 1.,
+                            !self.width_fit
+                                && self.zoom == 1.
+                                && !self.hwpx.as_ref().is_some_and(|h| h.continuous),
                         )
                         .clicked()
                         {
@@ -943,7 +1207,18 @@ impl DocumentTab {
                                     ui.close_menu()
                                 }
                             }
-                            self.menu_item(ui, "너비 맞춤", Cmd::Width)
+                            self.menu_item(ui, "너비 맞춤", Cmd::Width);
+                            if let Some(editor) = &mut self.hwpx {
+                                ui.separator();
+                                if ui.checkbox(&mut editor.continuous, "연속 스크롤").changed()
+                                {
+                                    editor.scroll_to_page(self.page);
+                                    self.width_fit = false;
+                                    self.pan = Vec2::ZERO;
+                                    self.wheel_fraction = 0.;
+                                    ui.close_menu();
+                                }
+                            }
                         });
                         if icon(ui, "next", "다음 페이지 · Page Down", false).clicked() {
                             if let Err(e) = self.step(1) {
@@ -1021,7 +1296,7 @@ impl DocumentTab {
     }
     fn bookmarks(&mut self, ctx: &egui::Context) {
         SidePanel::left("bookmarks")
-            .default_width(176.)
+            .default_width(OUTLINE_WIDTH)
             .width_range(
                 105. ..=((ctx.available_rect().width() - if self.props { 240. } else { 0. })
                     * 0.72)
@@ -1110,6 +1385,7 @@ impl DocumentTab {
     }
 }
 include!("properties.rs");
+include!("inline_layout.rs");
 include!("view.rs");
 include!("tabs.rs");
 include!("floating.rs");
@@ -1119,6 +1395,105 @@ include!("window_verify.rs");
 include!("keyboard_verify.rs");
 include!("blur_verify.rs");
 include!("row_verify.rs");
+include!("reading_verify.rs");
+include!("paragraph_verify.rs");
+#[cfg(test)]
+#[test]
+#[ignore = "requires SIMPLEPDF_R7H_SAMPLE"]
+fn select_and_replace_manual_illustrations() -> Result<()> {
+    let Some(path) = std::env::var_os("SIMPLEPDF_R7H_SAMPLE").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let ctx = egui::Context::default();
+    let mut tab = DocumentTab::new(0, FontDefinitions::default());
+    tab.install_doc(Session::open(
+        std::fs::read(&path)?,
+        Some(path),
+        String::new(),
+    )?);
+    for (page, points) in [
+        (17, [pos2(119., 107.), pos2(119., 187.)]),
+        (78, [pos2(265., 170.), pos2(220., 380.)]),
+    ] {
+        check_manual_illustrations(&mut tab, &ctx, page, points)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn check_manual_illustrations(
+    tab: &mut DocumentTab,
+    ctx: &egui::Context,
+    page: usize,
+    points: [Pos2; 2],
+) -> Result<()> {
+    tab.go(page)?;
+    tab.choose_mode(Mode::EditImage)?;
+    let tick =
+        |tab: &mut DocumentTab, events| verify_canvas_tick(ctx, tab, events, Modifiers::NONE);
+    tick(tab, vec![]);
+    ensure!(tab.error.is_empty(), "{}", tab.error);
+    let row = tab.row_layout(page, tab.view)?;
+    let screen = row.visible_pages(tab.view, tab.pan, ctx.pixels_per_point())[0].rect;
+    let original = tab.session()?.doc.page(page)?.render(1.)?;
+    let tmp = tempfile::tempdir()?;
+    for point in points {
+        let screen_point = screen.min + point.to_vec2() * row.scale;
+        tick(
+            tab,
+            vec![
+                Event::PointerMoved(screen_point),
+                pointer_event(screen_point, true),
+            ],
+        );
+        tick(tab, vec![pointer_event(screen_point, false)]);
+        let Some(Cmd::ReplaceImage(selected_page, pic)) = tab.cmd.take() else {
+            anyhow::bail!("{}쪽 그림 클릭 실패 {point:?}: {}", page + 1, tab.error);
+        };
+        ensure!(
+            selected_page == page && pic.contains(point) && pic.label().starts_with("벡터 그림")
+        );
+        let png = tmp.path().join("vector.png");
+        tab.session()?.export_picture(page, &pic, &png)?;
+        ensure!(
+            image::open(png)?.to_rgba8().pixels().any(|p| p[3] > 200
+                && if page == 17 {
+                    p[0] > 160 && p[1] > 100 && p[2] < 100
+                } else {
+                    p[0] < 100 && p[1] < 100 && p[2] < 100
+                }),
+            "원본 그림 색상"
+        );
+        let replacement = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            30,
+            30,
+            image::Rgb([205, 31, 51]),
+        ));
+        tab.doc
+            .as_mut()
+            .unwrap()
+            .replace_picture(page, &pic, &replacement)?;
+        let saved = tmp.path().join("test.pdf");
+        std::fs::write(&saved, tab.session()?.bytes())?;
+        let reopened = Document::open(std::fs::read(saved)?, "")?;
+        let after = reopened.page(page)?.render(1.)?;
+        ensure!(after.get_pixel(point.x as u32, point.y as u32).0[..3] == [205, 31, 51]);
+        let area = pic.bounds().expand(2.);
+        for (x, y, pixel) in after.enumerate_pixels() {
+            if !area.contains(pos2(x as f32, y as f32)) {
+                ensure!(
+                    original.get_pixel(x, y) == pixel,
+                    "그림 바깥의 픽셀 변경 {x},{y}"
+                );
+            }
+        }
+        tab.execute(Cmd::Undo)?;
+        ensure!(tab.session()?.doc.page(page)?.render(1.)? == original);
+        tick(tab, vec![]);
+    }
+    Ok(())
+}
+
 pub fn verify_image_modes() -> Result<()> {
     let ctx = egui::Context::default();
     let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -1275,6 +1650,52 @@ pub fn verify_image_modes() -> Result<()> {
         tick(tab, vec![]);
     }
     ensure!(tab.error.is_empty(), "이미지 도구 오류: {}", tab.error);
+    app.add(Session::open(doc.bytes()?, None, String::new())?, &ctx);
+    app.start_split(0, 1, &ctx)?;
+    app.tabs[0].book = false;
+    app.tabs[1].book = true;
+    let split_frame = |app: &mut App, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 720.))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            let (peer, left) = app.split_panes().unwrap();
+            if let Some(index) = draw_split(
+                ctx,
+                &mut app.tabs,
+                app.active,
+                peer,
+                left,
+                &[],
+                &mut app.full,
+                &mut app.split_ratio,
+                &mut app.split_sync_scroll,
+            ) {
+                app.select(index, ctx);
+            }
+        });
+    };
+    for index in [1, 0] {
+        split_frame(&mut app, vec![]);
+        let tab = &mut app.tabs[index];
+        let layout = tab.row_layout(0, tab.view)?;
+        let page = layout.visible_pages(tab.view, tab.pan, ctx.pixels_per_point())[0].rect;
+        let point = page.min + rect.center().to_vec2() * layout.scale;
+        split_frame(
+            &mut app,
+            vec![Event::PointerMoved(point), pointer_event(point, true)],
+        );
+        split_frame(&mut app, vec![pointer_event(point, false)]);
+        ensure!(
+            app.active == index
+                && matches!(app.tabs[index].cmd.take(),
+            Some(Cmd::ReplaceImage(0,p)) if p.contains(rect.center()))
+                && app.tabs[1 - index].cmd.is_none(),
+            "분할 화면에서 처음 클릭한 그림만 교체"
+        );
+    }
     Ok(())
 }
 fn label_position(output: &FullOutput, label: &str) -> Option<Pos2> {
@@ -1301,6 +1722,12 @@ pub fn verify_controls(path: &Path) -> Result<()> {
         ctx.run(raw, |ctx| a.update(ctx, frame))
     };
     tick(&mut app, vec![], Modifiers::NONE, &mut frame);
+    let start = Instant::now();
+    while app.opening_document() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+        tick(&mut app, vec![], Modifiers::NONE, &mut frame);
+    }
+    app.tabs[0].session()?;
     let center = app.tabs[0].view.center();
     ensure!(
         app.tabs[0].book
@@ -1321,7 +1748,7 @@ pub fn verify_controls(path: &Path) -> Result<()> {
         tab.change_zoom(zoom);
         tab.dest(Destination {
             page: 0,
-            point: Some(first),
+            point: Some(DestinationPoint::Display(first)),
         })?;
         tick(&mut app, vec![], Modifiers::NONE, &mut frame);
         let tab = &mut app.tabs[0];
@@ -1567,16 +1994,51 @@ pub fn verify_controls(path: &Path) -> Result<()> {
             .is_some_and(|e| e.style.font.is_none()),
         "원본 글꼴 복원"
     );
-    tick(
+    let typing = tick(
         &mut app,
         vec![Event::Text("A".into())],
         Modifiers::NONE,
         &mut frame,
     );
     let edited = app.tabs[0].edit.as_ref().unwrap().text.clone();
+    let preview_id = app.tabs[0]
+        .edit_preview
+        .as_ref()
+        .and_then(|p| p.tile.as_ref())
+        .context("PDF 글꼴 미리보기")?
+        .1
+        .id();
     ensure!(
-        edited.contains('A') && app.tabs[0].preview.is_some(),
-        "글꼴 미리보기"
+        edited.contains('A')
+            && app.tabs[0].has_pending_edit()
+            && typing
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Mesh(m) if m.texture_id == preview_id)),
+        "첫 입력 프레임에 편집 글자 표시"
+    );
+    let base_texture = app.tabs[0].surfaces[&0].id();
+    let typed = ["한", "글", "1", "2"];
+    for text in typed {
+        tick(
+            &mut app,
+            vec![Event::Text(text.into())],
+            Modifiers::NONE,
+            &mut frame,
+        );
+        ensure!(
+            app.tabs[0].surfaces[&0].id() == base_texture,
+            "연속 입력 중 PDF 미리보기와 페이지 텍스처 재생성"
+        );
+    }
+    let edited = app.tabs[0].edit.as_ref().unwrap().text.clone();
+    ensure!(edited.contains("한글12"));
+    for _ in 0..25 {
+        tick(&mut app, vec![], Modifiers::NONE, &mut frame);
+    }
+    ensure!(
+        app.tabs[0].has_pending_edit() && app.tabs[0].surfaces[&0].id() == base_texture,
+        "입력이 멈춘 뒤에도 원본 페이지와 편집 상태 유지"
     );
     tick(
         &mut app,
@@ -1688,6 +2150,206 @@ pub fn verify_controls(path: &Path) -> Result<()> {
         "화면 오류: {}",
         app.tabs[0].error
     );
+    // Start with two viewing tabs, choose the shared tool once, then edit right and left.
+    app.tabs[0].book = false;
+    app.tabs[0].choose_mode(Mode::View)?;
+    app.add(
+        Session::open(std::fs::read(path)?, None, String::new())?,
+        &ctx,
+    );
+    app.tabs[1].book = true;
+    app.start_split(0, 1, &ctx)?;
+    tick(&mut app, vec![], Modifiers::NONE, &mut frame);
+    press(&mut app, Key::E, Modifiers::NONE, &mut frame);
+    for (index, initial, suffix) in [(1, "ㅇ", "우"), (0, "ㅈ", "좌")] {
+        let tab = &mut app.tabs[index];
+        let page = tab.session()?.doc.page(0)?;
+        let run = page.layout()?.runs[0].clone();
+        let origin = tab.view.center() - page.size * tab.scale * 0.5;
+        let point = origin + run.rect.center().to_vec2() * tab.scale;
+        drop(page);
+        let untouched = app.tabs[1 - index].session()?.bytes().to_vec();
+        click(&mut app, point, &mut frame);
+        for event in [
+            ImeEvent::Enabled,
+            ImeEvent::Preedit(initial.into()),
+            ImeEvent::Commit(suffix.into()),
+            ImeEvent::Disabled,
+        ] {
+            tick(
+                &mut app,
+                vec![Event::Ime(event)],
+                Modifiers::NONE,
+                &mut frame,
+            );
+        }
+        ensure!(
+            app.active == index
+                && app.tabs[index]
+                    .edit
+                    .as_ref()
+                    .is_some_and(|e| e.text.contains(suffix)),
+            "분할 화면에서 클릭한 문구에 즉시 입력"
+        );
+        press(&mut app, Key::Enter, Modifiers::NONE, &mut frame);
+        ensure!(
+            app.tabs[index].session()?.doc.page(0)?.layout()?.runs[0]
+                .text
+                .contains(suffix)
+                && app.tabs[1 - index].session()?.bytes() == untouched,
+            "선택한 PDF에만 편집 적용"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn wheel_samples() -> impl Iterator<Item = f32> {
+    [(32, -1.), (16, 1.), (12, -3.), (12, 3.)]
+        .into_iter()
+        .flat_map(|(n, d)| std::iter::repeat_n(d, n))
+}
+
+impl App {
+    pub(crate) fn probe_texture(&self) -> Option<[usize; 2]> {
+        let tab = &self.tabs[self.active];
+        tab.surfaces
+            .get(&tab.page)
+            .or_else(|| tab.previews.get(&tab.page))
+            .map(|t| t.size())
+    }
+    pub(crate) fn probe_page(&self) -> (usize, usize, bool) {
+        let tab = &self.tabs[self.active];
+        (
+            tab.page,
+            tab.count(),
+            tab.surfaces.contains_key(&tab.page) || tab.previews.contains_key(&tab.page),
+        )
+    }
+}
+
+pub fn verify_document_wheel(
+    path: &Path,
+    report: &Path,
+    reading: bool,
+    second: Option<&Path>,
+) -> Result<()> {
+    use eframe::App as _;
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        vec![path.into()],
+    );
+    let mut frame = eframe::Frame::_new_kittest();
+    let start = Instant::now();
+    let mut tick = |app: &mut App, delta: f32| {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1920., 1140.))),
+            time: Some(start.elapsed().as_secs_f64()),
+            ..Default::default()
+        };
+        if reading {
+            input.max_texture_side = Some(8192);
+        }
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.5);
+        input.events.push(Event::PointerMoved(pos2(900., 500.)));
+        if delta != 0. {
+            input.events.push(Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: vec2(0., delta),
+                modifiers: Modifiers::NONE,
+            });
+        }
+        ctx.run(input, |ctx| app.update(ctx, &mut frame))
+    };
+    while app.opening_document() {
+        tick(&mut app, 0.);
+        ensure!(start.elapsed() < Duration::from_secs(20), "opening timeout");
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    ensure!(
+        app.tabs[0].doc.is_some() && app.tabs[0].error.is_empty(),
+        "문서 열기 실패"
+    );
+    if reading {
+        return verify_reading(&mut app, &ctx, report, second, tick);
+    }
+    let open_time = start.elapsed();
+    let settle = Instant::now();
+    while settle.elapsed() < Duration::from_millis(500) {
+        tick(&mut app, 0.);
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    let mut missing = 0;
+    let mut samples = 0;
+    let mut longest = Duration::ZERO;
+    let mut frames = Vec::new();
+    let mut full = 0;
+    let mut native = 0;
+    let mut min_side = usize::MAX;
+    let mut missed = Vec::new();
+    for delta in wheel_samples() {
+        let before = app.tabs[0].page;
+        let frame_start = Instant::now();
+        let painted = tick(&mut app, delta);
+        let elapsed = frame_start.elapsed();
+        longest = longest.max(elapsed);
+        frames.push(elapsed);
+        let tab = &app.tabs[0];
+        let expected = before
+            .saturating_add_signed(-delta as isize)
+            .min(tab.count() - 1);
+        ensure!(
+            tab.page == expected && tab.error.is_empty(),
+            "wheel target mismatch"
+        );
+        let texture = tab
+            .surfaces
+            .get(&expected)
+            .or_else(|| tab.previews.get(&expected));
+        let drawn = painted.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Mesh(m) if texture.is_some_and(|t| t.id() == m.texture_id) => {
+                Some(m.calc_bounds().size() * ctx.pixels_per_point())
+            }
+            _ => None,
+        });
+        if let (Some(tex), Some(display)) = (texture, drawn) {
+            let [w, h] = tex.size();
+            min_side = min_side.min(w.max(h));
+            native += usize::from(
+                w + 1 >= display.x.round() as usize && h + 1 >= display.y.round() as usize,
+            );
+            full += usize::from(tab.surfaces.contains_key(&expected));
+        } else {
+            missed.push(expected + 1);
+            missing += 1;
+        }
+        samples += 1;
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let stop = Instant::now();
+    let restored = loop {
+        tick(&mut app, 0.);
+        let tab = &app.tabs[0];
+        if tab.surfaces.contains_key(&tab.page) {
+            break stop.elapsed();
+        }
+        ensure!(
+            stop.elapsed() < Duration::from_secs(10),
+            "final page resolution timeout"
+        );
+        std::thread::sleep(Duration::from_millis(8));
+    };
+    let pages = app.tabs[0].count();
+    frames.sort_unstable();
+    let p95 = frames[(samples * 95_usize).div_ceil(100) - 1];
+    let close = Instant::now();
+    app.close_tab(0, &ctx)?;
+    let tab_close = close.elapsed();
+    std::fs::write(report, format!("pages={pages} switches={samples} missing_first_frames={missing} max_ui={longest:?} final_full={restored:?}\nbase_first_frames={full} native_first_frames={native} min_long_side_px={min_side} p95_ui={p95:?} open_to_base={open_time:?} close_tab={tab_close:?} missing_pages={missed:?}\n"))?;
     Ok(())
 }
 
@@ -1701,12 +2363,25 @@ pub fn verify_page_scroll() -> Result<()> {
     let cc = eframe::CreationContext::_new_kittest(ctx.clone());
     let mut app = App::new(&cc, vec![]);
     app.tabs[0].install_doc(Session::open(doc.bytes()?, None, String::new())?);
+    ensure!(app.tabs[0].page_sizes.is_empty(), "opening must defer page size lookup");
+    ensure!(ScreenRaster::tile(0, [100, 100], [0, 0], [100, 100]).is_tile());
     let mut frame = eframe::Frame::_new_kittest();
     let mut now = 0.0;
     let dpi = std::cell::Cell::new(1.0);
+    let window_size = std::cell::Cell::new(vec2(1080., 720.));
+    let fullscreen_key = std::cell::Cell::new(false);
     let mut tick = |app: &mut App, unit: MouseWheelUnit, deltas: &[f32], dt: f32| {
         now += f64::from(dt);
         let mut events = vec![Event::PointerMoved(pos2(650., 335.))];
+        if fullscreen_key.replace(false) {
+            events.push(Event::Key {
+                key: Key::F11,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        }
         events.extend(deltas.iter().copied().map(|y| Event::MouseWheel {
             unit,
             delta: vec2(0., y),
@@ -1715,7 +2390,7 @@ pub fn verify_page_scroll() -> Result<()> {
         let mut raw = RawInput {
             time: Some(now),
             predicted_dt: dt,
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 720.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window_size.get())),
             events,
             ..Default::default()
         };
@@ -1737,6 +2412,7 @@ pub fn verify_page_scroll() -> Result<()> {
                 if let Some((&page, texture)) = app.tabs[0]
                     .surfaces
                     .iter()
+                    .chain(app.tabs[0].previews.iter())
                     .find(|(_, s)| s.id() == mesh.texture_id)
                 {
                     let rect = mesh.calc_bounds();
@@ -1750,7 +2426,13 @@ pub fn verify_page_scroll() -> Result<()> {
                     let [w, h] = texture.size();
                     ensure!(
                         (origin - origin.round()).length() < 0.001
-                            && (rect.size() * ppp - vec2(w as f32, h as f32)).length() < 0.001,
+                            && if app.tabs[0].previews.get(&page).is_some_and(|p| p.id() == texture.id()) {
+                                w + 2 >= (rect.width() * ppp / app.tabs[0].zoom).round() as usize
+                                    && h + 2 >= (rect.height() * ppp / app.tabs[0].zoom).round() as usize
+                            } else {
+                                let expected = base_raster_dimensions(rect.size() * ppp / app.tabs[0].zoom, ctx.input(|i| i.max_texture_side));
+                                w.abs_diff(expected[0]) <= 2 && h.abs_diff(expected[1]) <= 2
+                            },
                         "실제 픽셀과 페이지 텍스처 일치"
                     );
                     pages.push(page);
@@ -1781,7 +2463,7 @@ pub fn verify_page_scroll() -> Result<()> {
     let revisit = app.tabs[0].surfaces[&0].id();
     tick(&mut app, line, &[-1., 1.], 0.004);
     ensure!(
-        app.tabs[0].page == 0 && app.tabs[0].surfaces[&0].id() == revisit && revisit != original,
+        app.tabs[0].page == 0 && app.tabs[0].surfaces[&0].id() == revisit && revisit == original,
         "되돌림 시 화면 재사용"
     );
 
@@ -1797,9 +2479,13 @@ pub fn verify_page_scroll() -> Result<()> {
     );
     app.tabs[0].execute(Cmd::Spread)?;
     app.tabs[0].go(0)?;
-    let painted = tick(&mut app, line, &[-2., -1.], 0.004);
-    check_painted(&app, &painted, &[6, 7])?;
+    let mut painted = tick(&mut app, line, &[-2., -1.], 0.004);
     ensure!(app.tabs[0].page == 6, "두 페이지 연속 전환");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !app.tabs[0].surfaces.contains_key(&7) && Instant::now() < deadline {
+        painted = tick(&mut app, line, &[], 0.016);
+    }
+    check_painted(&app, &painted, &[6, 7])?;
     let painted = tick(&mut app, line, &[-5.], 0.004);
     check_painted(&app, &painted, &[8])?;
     ensure!(app.tabs[0].page == 8, "홀수 마지막 페이지");
@@ -1837,7 +2523,12 @@ pub fn verify_page_scroll() -> Result<()> {
         for zoom in [1., 0.75, 0.76] {
             app.tabs[0].change_zoom(zoom);
             app.tabs[0].quality = Instant::now();
-            let painted = tick(&mut app, line, &[], 0.016);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut painted = tick(&mut app, line, &[], 0.016);
+            while check_painted(&app, &painted, &[0]).is_err() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+                painted = tick(&mut app, line, &[], 0.016);
+            }
             ensure!(
                 (ctx.pixels_per_point() - density).abs() < 0.001,
                 "화면 배율 적용"
@@ -1845,6 +2536,148 @@ pub fn verify_page_scroll() -> Result<()> {
             check_painted(&app, &painted, &[0])?;
         }
     }
+    dpi.set(1.);
+    app.tabs[0].change_zoom(1.);
+    app.tabs[0].quality = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let painted = tick(&mut app, line, &[], 0.016);
+        if check_painted(&app, &painted, &[0]).is_ok() || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let window_texture = app.tabs[0].surfaces[&0].id();
+    fullscreen_key.set(true);
+    window_size.set(vec2(1440., 960.));
+    tick(&mut app, line, &[], 0.016);
+    ensure!(
+        app.full && app.tabs[0].surfaces[&0].id() == window_texture,
+        "전체 화면으로 전환하는 동안 페이지 유지"
+    );
+    app.tabs[0].quality = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut painted = tick(&mut app, line, &[], 0.016);
+    while (app.tabs[0].surfaces[&0].id() == window_texture
+        || check_painted(&app, &painted, &[0]).is_err())
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+        painted = tick(&mut app, line, &[], 0.016);
+    }
+    check_painted(&app, &painted, &[0])?;
+    ensure!(
+        app.tabs[0].surfaces[&0].id() != window_texture,
+        "전체 화면 해상도 갱신"
+    );
+    // Verify background worker restores offscreen pages automatically without switching pages.
+    let fs_view = app.tabs[0].view;
+    let ppp = ctx.pixels_per_point();
+    let max_side = ctx.input(|i| i.max_texture_side);
+    let expected_p1 = base_raster_dimensions(
+        app.tabs[0]
+            .row_layout(1, fs_view)?
+            .visible_pages(fs_view, Vec2::ZERO, ppp)[0]
+            .rect
+            .size()
+            * ppp,
+        max_side,
+    );
+    let expected_p2 = base_raster_dimensions(
+        app.tabs[0]
+            .row_layout(2, fs_view)?
+            .visible_pages(fs_view, Vec2::ZERO, ppp)[0]
+            .rect
+            .size()
+            * ppp,
+        max_side,
+    );
+    let bg_deadline = Instant::now() + Duration::from_secs(4);
+    while (!app.tabs[0]
+        .surfaces
+        .get(&1)
+        .is_some_and(|t| t.size() == expected_p1)
+        || !app.tabs[0]
+            .surfaces
+            .get(&2)
+            .is_some_and(|t| t.size() == expected_p2))
+        && Instant::now() < bg_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = tick(&mut app, line, &[], 0.016);
+    }
+    ensure!(
+        app.tabs[0]
+            .surfaces
+            .get(&1)
+            .is_some_and(|t| t.size() == expected_p1)
+            && app.tabs[0]
+                .surfaces
+                .get(&2)
+                .is_some_and(|t| t.size() == expected_p2),
+        "페이지 전환 없이 백그라운드 전체 페이지 해상도 자동 복원"
+    );
+    fullscreen_key.set(true);
+    window_size.set(vec2(1080., 720.));
+    tick(&mut app, line, &[], 0.016);
+    ensure!(
+        !app.full && app.tabs[0].surfaces[&0].id() == window_texture,
+        "창 모드 복귀 시 기존 해상도 재사용"
+    );
+    // Common wheel steps must use the same high-resolution page, even after settling.
+    let mut longest_zoom_frame = Duration::ZERO;
+    for zoom in [0.65, 1.25, 0.8, 1.5, 1.0].into_iter().cycle().take(50) {
+        let start = Instant::now();
+        app.tabs[0].change_zoom(zoom);
+        app.tabs[0].quality = Instant::now();
+        tick(&mut app, line, &[], 0.016);
+        longest_zoom_frame = longest_zoom_frame.max(start.elapsed());
+        ensure!(app.tabs[0].surfaces[&0].id() == window_texture && app.tabs[0].detail_tiles.is_empty(),
+            "common zoom levels should share one texture");
+    }
+    eprintln!("50 zoom frames, longest UI update: {longest_zoom_frame:?}");
+    // Verify 2-tier zoom: zooming in keeps base texture untouched and creates a
+    // viewport-clipped detail tile; zooming back down reuses the detail tile, and
+    // returning to 100% reuses the original base texture with zero regeneration.
+    app.tabs[0].change_zoom(3.0);
+    app.tabs[0].quality = Instant::now();
+    let zoom_deadline = Instant::now() + Duration::from_secs(3);
+    while !app.tabs[0].detail_tiles.contains_key(&0) && Instant::now() < zoom_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = tick(&mut app, line, &[], 0.016);
+    }
+    ensure!(
+        app.tabs[0].surfaces[&0].id() == window_texture,
+        "확대 시 기본 베이스 텍스처 유지"
+    );
+    let detail_tile = app.tabs[0]
+        .detail_tiles
+        .get(&0)
+        .context("확대 시 뷰포트 클립 디테일 타일 생성")?;
+    let detail_id = detail_tile.texture.id();
+    let detail_pixels = detail_tile.texture.size();
+    let detail_full = detail_tile.full;
+    ensure!(
+        detail_pixels[0] < detail_full[0] || detail_pixels[1] < detail_full[1],
+        "디테일 타일은 전체 페이지 대신 뷰포트 영역만 렌더링 ({detail_pixels:?} vs {detail_full:?})"
+    );
+    app.tabs[0].change_zoom(2.6);
+    app.tabs[0].quality = Instant::now();
+    tick(&mut app, line, &[], 0.016);
+    ensure!(
+        app.tabs[0]
+            .detail_tiles
+            .get(&0)
+            .is_some_and(|t| t.texture.id() == detail_id),
+        "축소 시 기존 고해상도 디테일 타일 재사용"
+    );
+    app.tabs[0].change_zoom(1.0);
+    app.tabs[0].quality = Instant::now();
+    tick(&mut app, line, &[], 0.016);
+    ensure!(
+        app.tabs[0].surfaces[&0].id() == window_texture && !app.tabs[0].detail_tiles.contains_key(&0),
+        "100% 복귀 시 원본 베이스 텍스처 즉시 재사용"
+    );
     ensure!(
         app.tabs[0].error.is_empty(),
         "휠 검증 중 화면 오류: {}",

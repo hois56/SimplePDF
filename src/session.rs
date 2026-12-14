@@ -14,6 +14,10 @@ struct Snapshot {
     data: Arc<Vec<u8>>,
     id: u64,
 }
+enum Revision {
+    TextEdit,
+    DocumentChange,
+}
 pub struct Session {
     pub doc: Document,
     pub path: Option<PathBuf>,
@@ -27,6 +31,7 @@ pub struct Session {
 }
 impl Session {
     pub fn open(data: Vec<u8>, path: Option<PathBuf>, password: String) -> Result<Self> {
+        let data = Arc::new(data);
         let doc = Document::open(data.clone(), &password)?;
         let bookmarks = doc.bookmarks();
         let saved = path.is_some().then_some(0);
@@ -35,10 +40,7 @@ impl Session {
             path,
             password,
             bookmarks,
-            current: Snapshot {
-                data: Arc::new(data),
-                id: 0,
-            },
+            current: Snapshot { data, id: 0 },
             undo: Default::default(),
             redo: vec![],
             saved,
@@ -51,26 +53,36 @@ impl Session {
     pub fn bytes(&self) -> &[u8] {
         &self.current.data
     }
+    pub fn bytes_arc(&self) -> Arc<Vec<u8>> {
+        self.current.data.clone()
+    }
     pub fn apply(&mut self, modify: impl FnOnce(&Document) -> Result<()>) -> Result<()> {
         ensure!(
             self.doc.editable(),
             "이 PDF는 편집 권한이 제한되어 있습니다."
         );
-        let work = Document::open(self.bytes().to_vec(), &self.password)?;
+        let work = Document::open(self.current.data.clone(), &self.password)?;
         modify(&work)?;
-        self.replace(work.bytes()?)
+        self.replace(work.bytes()?, Revision::DocumentChange)
     }
-    pub fn edit(&mut self, edit: &crate::pdf::Edit, base: Option<&[u8]>) -> Result<()> {
+    pub fn edited_copy(
+        &self,
+        edit: &crate::pdf::Edit,
+        base: Option<&Arc<Vec<u8>>>,
+    ) -> Result<Document> {
         ensure!(
             self.doc.editable(),
             "이 PDF는 편집 권한이 제한되어 있습니다."
         );
-        let d = Document::open(
-            base.unwrap_or_else(|| self.bytes()).to_vec(),
-            &self.password,
-        )?;
+        let d = self.edit_source(base)?;
         d.page(edit.page)?.edit(edit)?;
-        self.replace(d.bytes()?)
+        Ok(d)
+    }
+    pub fn edit_source(&self, base: Option<&Arc<Vec<u8>>>) -> Result<Document> {
+        Document::open(base.unwrap_or(&self.current.data).clone(), &self.password)
+    }
+    pub fn edit(&mut self, edit: &crate::pdf::Edit, base: Option<&Arc<Vec<u8>>>) -> Result<()> {
+        self.replace(self.edited_copy(edit, base)?.bytes()?, Revision::TextEdit)
     }
     pub fn export_picture(
         &self,
@@ -100,7 +112,10 @@ impl Session {
             "이 PDF는 편집 권한이 제한되어 있습니다."
         );
         let work = crate::pictures::open(self.bytes(), &self.password)?;
-        self.replace(crate::pictures::replace(work, number, picture, image)?)
+        self.replace(
+            crate::pictures::replace(work, number, picture, image)?,
+            Revision::DocumentChange,
+        )
     }
     pub fn blur(&mut self, page: usize, rect: Rect) -> Result<()> {
         ensure!(
@@ -111,16 +126,20 @@ impl Session {
             !self.doc.encrypted(),
             "암호화된 PDF는 원본 보호를 위해 블러를 적용할 수 없습니다."
         );
-        self.replace(crate::blur::apply(self.bytes(), &self.doc, page, rect)?)
+        self.replace(
+            crate::blur::apply(self.bytes(), &self.doc, page, rect)?,
+            Revision::DocumentChange,
+        )
     }
-    fn replace(&mut self, data: Vec<u8>) -> Result<()> {
+    fn replace(&mut self, data: Vec<u8>, revision: Revision) -> Result<()> {
+        let data = Arc::new(data);
         let doc = Document::open(data.clone(), &self.password)?;
         ensure!(
             !self.doc.encrypted() || doc.encrypted(),
             "원본 PDF 암호를 유지할 수 없습니다."
         );
         let current = Snapshot {
-            data: Arc::new(data),
+            data,
             id: self.next,
         };
         self.next += 1;
@@ -133,7 +152,10 @@ impl Session {
         {
             self.undo.pop_front();
         }
-        self.bookmarks = doc.bookmarks();
+        // Resolving outline destinations can load dozens of pages. Text edits preserve their geometry.
+        if matches!(revision, Revision::DocumentChange) {
+            self.bookmarks = doc.bookmarks();
+        }
         self.doc = doc;
         Ok(())
     }
@@ -144,7 +166,7 @@ impl Session {
             self.undo.back()
         };
         if let Some(next) = next {
-            let doc = Document::open(next.data.as_ref().clone(), &self.password)?;
+            let doc = Document::open(next.data.clone(), &self.password)?;
             let data = if redo {
                 self.redo.pop().unwrap()
             } else {
@@ -162,6 +184,15 @@ impl Session {
         Ok(())
     }
     pub fn save(&mut self, path: &Path) -> Result<()> {
+        let imported_hwpx = self.path.as_deref().is_some_and(crate::hwpx::is_hwpx);
+        ensure!(
+            !crate::hwpx::is_hwpx(path)
+                && (!imported_hwpx
+                    || path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))),
+            "편집한 문서는 .pdf 확장자로 저장하세요."
+        );
         save_atomic(path, self.bytes())?;
         self.path = Some(path.into());
         self.saved = Some(self.current.id);
@@ -260,7 +291,7 @@ impl Session {
         }
         let mut out = vec![];
         pdf.save_to(&mut out)?;
-        self.replace(out)
+        self.replace(out, Revision::DocumentChange)
     }
 }
 pub enum BookmarkOp {
@@ -450,7 +481,7 @@ pub fn rows(runs: &[Run]) -> Vec<Vec<&Run>> {
     let mut lines: Vec<Vec<&Run>> = vec![];
     for run in sorted {
         if let Some(last) = lines.last_mut() {
-            if (last[0].origin.y - run.origin.y).abs() <= run.size.min(last[0].size) * 0.23 {
+            if last[0].same_line(run) {
                 last.push(run);
                 continue;
             }
@@ -462,25 +493,123 @@ pub fn rows(runs: &[Run]) -> Vec<Vec<&Run>> {
     }
     lines
 }
-pub fn edit_line(layout: &Layout, point: Pos2) -> Vec<Run> {
-    for line in rows(&layout.runs) {
-        if let Some(index) = line.iter().position(|r| r.rect.expand(2.).contains(point)) {
-            let mut start = index;
-            let mut end = index + 1;
-            while start > 0
-                && line[start].rect.left() - line[start - 1].rect.right() < line[start].size * 0.6
-            {
-                start -= 1
-            }
-            while end < line.len()
-                && line[end].rect.left() - line[end - 1].rect.right() < line[end].size * 0.6
-            {
-                end += 1
-            }
-            return line[start..end].iter().map(|r| (*r).clone()).collect();
+fn list_start(text: &str) -> bool {
+    let s = text.trim_start();
+    if s.starts_with(['•', '●', '○', '▪', '◦', '∙', '‣', '■', '\u{f0b7}']) || s.starts_with("- ")
+    {
+        return true;
+    }
+    let number = s.strip_prefix('(').unwrap_or(s);
+    let tail = number.trim_start_matches(|c: char| c.is_ascii_digit());
+    tail.len() < number.len()
+        && (tail == "." || tail == ")" || tail.starts_with(". ") || tail.starts_with(") "))
+}
+
+pub fn edit_paragraph(layout: &Layout, point: Pos2) -> Vec<Run> {
+    struct Line<'a> {
+        runs: Vec<&'a Run>,
+        rect: Rect,
+        item: bool,
+    }
+    let mut lines = Vec::new();
+    for row in rows(&layout.runs) {
+        for part in row.chunk_by(|a, b| {
+            let gap = b.rect.left() - a.rect.right();
+            gap < a.em().min(b.em()) * 0.85
+                && !list_start(&b.text)
+                && !layout.rules.iter().any(|(p, q)| {
+                    (p.x - q.x).abs() < 0.5
+                        && p.x > a.rect.right()
+                        && p.x < b.rect.left()
+                        && (p.y.min(q.y)..=p.y.max(q.y)).contains(&a.rect.center().y)
+                })
+        }) {
+            let first = part[0];
+            let rect = part.iter().fold(Rect::NOTHING, |r, v| r.union(v.rect));
+            // Some PDFs draw a bullet as a separate object, or as a small filled path.
+            let marker = |r: Rect| {
+                r.right() <= rect.left()
+                    && rect.left() - r.right() < first.em() * 2.5
+                    && (r.center().y - rect.center().y).abs() < first.em() * 0.45
+            };
+            let item = list_start(&first.text)
+                || row.iter().any(|r| list_start(&r.text) && marker(r.rect))
+                || layout.graphics.iter().any(|(_, r, _)| {
+                    r.width() <= first.em()
+                        && r.height() <= first.em()
+                        && r.is_positive()
+                        && marker(*r)
+                });
+            lines.push(Line {
+                runs: part.to_vec(),
+                rect,
+                item,
+            });
         }
     }
-    vec![]
+    let Some(hit) = lines
+        .iter()
+        .position(|line| line.rect.expand(1.).contains(point))
+    else {
+        return Vec::new();
+    };
+    let continues = |a: &Line, b: &Line| {
+        let (first, next) = (a.runs[0], b.runs[0]);
+        let em = first.em();
+        let dy = next.origin.y - first.origin.y;
+        let indent = b.rect.left() - a.rect.left();
+        !b.item
+            && dy >= em * 0.68
+            && dy <= em * 1.8
+            && (next.em() / em - 1.).abs() <= 0.16
+            && first.bold == next.bold
+            && first.matrix.a > 0.
+            && next.matrix.a > 0.
+            && first.matrix.b.abs() < 0.001
+            && next.matrix.b.abs() < 0.001
+            && (indent.abs() <= em * 0.65 || (a.item && (0. ..=em * 2.5).contains(&indent)))
+            && !layout.rules.iter().any(|(p, q)| {
+                (p.y - q.y).abs() < 0.6
+                    && p.y > a.rect.center().y
+                    && p.y < b.rect.center().y
+                    && p.x.min(q.x) < b.rect.right()
+                    && p.x.max(q.x) > b.rect.left()
+            })
+    };
+    // Follow adjacent lines in the same column in either direction from the hit.
+    let neighbor = |i: usize, down: bool| {
+        let here = &lines[i];
+        let nearby = |j: &usize| {
+            let r = lines[*j].rect;
+            r.left() < here.rect.right() && r.right() > here.rect.left()
+        };
+        if down {
+            (i + 1..lines.len())
+                .find(nearby)
+                .filter(|&j| continues(here, &lines[j]))
+        } else {
+            (0..i)
+                .rev()
+                .find(nearby)
+                .filter(|&j| continues(&lines[j], here))
+        }
+    };
+    let mut selected = vec![hit];
+    let mut i = hit;
+    while let Some(prev) = neighbor(i, false) {
+        selected.push(prev);
+        i = prev;
+    }
+    selected.reverse();
+    i = hit;
+    while let Some(next) = neighbor(i, true) {
+        selected.push(next);
+        i = next;
+    }
+    selected
+        .into_iter()
+        .flat_map(|j| lines[j].runs.iter().map(|r| (**r).clone()))
+        .collect()
 }
 pub fn inferred(
     layout: &Layout,

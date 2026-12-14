@@ -131,7 +131,7 @@ pub fn run(dir: &Path) -> Result<()> {
             "한글 입력 {:?}",
             layout.runs
         );
-        let runs = session::edit_line(&layout, layout.runs[0].rect.center());
+        let runs = session::edit_paragraph(&layout, layout.runs[0].rect.center());
         let font_before = s.doc.page(0)?.font_bytes(runs[0].index);
         let edited = Edit {
             runs,
@@ -164,6 +164,13 @@ pub fn run(dir: &Path) -> Result<()> {
             "한글 부분 검색"
         );
         passed.push("실행 취소·다시 실행·저장·검색");
+        crate::printing::verify(&s.doc)?;
+        crate::print_ui::verify()?;
+        crate::page_panel::verify()?;
+        passed.push("페이지 작업: 시각적 선택, 중간 삽입, 병합 순서, 추출 순서");
+        passed.push("인쇄: 페이지 범위·가로/세로·해상도·Windows GDI 출력");
+        crate::security::verify(tmp.path(), &s)?;
+        passed.push("PDF 보안: RC4·AES-128·AES-256, 소유자 암호, 원본 보호, 출력 렌더 비교");
         s.apply(|d| d.import(&check, &[0, 0]))?;
         ensure!(s.doc.count() == 3);
         s.apply(|d| d.rotate(1))?;
@@ -212,12 +219,16 @@ pub fn run(dir: &Path) -> Result<()> {
         crate::app::verify_keyboard_navigation()?;
         passed.push("키보드: 단일/두 페이지 이동·처음/끝·방향키·한 화면 스크롤·확대/축소·연속/혼합 입력·검색과 페이지 입력·IME·대화상자 보호·새 문서와 탭 닫기");
         crate::app::verify_page_scroll()?;
-        passed.push("연속 휠·프레임 내 합산·방향 반전·첫 프레임 즉시 전환·두 페이지·정밀 스크롤·축소 및 DPI별 픽셀 정렬");
+        passed.push("연속 휠·프레임 내 합산·방향 반전·두 페이지·정밀 스크롤·DPI별 픽셀 정렬·전체 화면 전환 중 페이지 유지와 창 모드 복귀 시 재사용");
         crate::app::verify_controls(&file)?;
+        crate::app::verify_paragraph_editor()?;
+        passed.push(
+            "한글 문단·글머리표와 열 구분·확대별 글자 좌표 커서·여러 줄 드래그·교체·저장·실행 취소",
+        );
         crate::app::verify_table_row_drag()?;
         crate::app::verify_split_layout()?;
         crate::app::verify_split_scroll()?;
-        passed.push("분할 동시 스크롤 전환·양방향·페이지 이동·독립 확대");
+        passed.push("분할 양쪽 문구 수정·독립 적용, 연속 입력 중 편집 화면 유지, Shift+휠 가로 이동·동시 세로 스크롤·독립 확대");
         crate::app::verify_window_workspace()?;
         crate::app::verify_snap_geometry()?;
         crate::app::verify_dock_visuals()?;
@@ -276,7 +287,7 @@ pub fn run(dir: &Path) -> Result<()> {
         if dir.join("forms.pdf").is_file() {
             let bytes = std::fs::read(dir.join("forms.pdf"))?;
             let source = Document::open(bytes.clone(), "")?;
-            let base = crate::forms::page_copy(&bytes, "", 0)?;
+            let base = std::sync::Arc::new(crate::forms::page_copy(&bytes, "", 0)?);
             let d = Document::open(base.clone(), "")?;
             ensure!(
                 source.page(0)?.render(1.)? == d.page(0)?.render(1.)?,
@@ -331,14 +342,23 @@ fn verify_picture_replacement(tmp: &Path) -> Result<()> {
         "Type"=>"XObject", "Subtype"=>"Form", "BBox"=>vec![0.into(),0.into(),80.into(),40.into()],
         "Resources"=>dictionary!{"XObject"=>dictionary!{"Photo"=>photo}}
     }, b"q 4 0 72 40 re W n 80 0 0 40 0 0 cm /Photo Do Q 0 g 37 18 6 4 re f".to_vec()));
+    let font =
+        fixture.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica"});
+    let icon = fixture.add_object(Stream::new(dictionary! {
+        "Type"=>"XObject", "Subtype"=>"Form", "BBox"=>vec![(-10).into(),20.into(),10.into(),30.into()],
+        "Resources"=>dictionary!{"Font"=>dictionary!{"F1"=>font}},
+        "Matrix"=>vec![0.into(),1.into(),(-1).into(),0.into(),30.into(),10.into()]
+    }, b"1 0.5 0 rg -10 20 20 10 re f 0 G -9 22 m -4 22 l S 0 g BT /F1 4 Tf -9 24 Td (J5) Tj ET".to_vec()));
     let content = fixture.add_object(Stream::new(
         Dictionary::new(),
-        b"q 0 1 -1 0 120 100 cm /Tile Do Q q 1 0 0 1 170 100 cm /Tile Do Q".to_vec(),
+        b"q 0 1 -1 0 120 100 cm /Tile Do Q q 1 0 0 1 170 100 cm /Tile Do Q
+          q 1 0 0 1 250 100 cm /Icon Do Q q 1 0 0 1 300 100 cm /Icon Do Q"
+            .to_vec(),
     ));
     let dict = fixture.get_dictionary_mut(pid)?;
     dict.set(
         "Resources",
-        dictionary! {"XObject"=>dictionary!{"Tile"=>form}},
+        dictionary! {"XObject"=>dictionary!{"Tile"=>form, "Icon"=>icon}},
     );
     dict.set("Contents", content);
     let mut data = vec![];
@@ -347,7 +367,7 @@ fn verify_picture_replacement(tmp: &Path) -> Result<()> {
     let page = session.doc.page(0)?;
     let targets = crate::pictures::placements(&fixture, 0, &page)?;
     ensure!(
-        targets.len() == 2
+        targets.len() == 4
             && targets[0].contains(page.display(100., 120.))
             && !targets[0].contains(page.display(100., 102.)),
         "회전과 클리핑 영역 선택"
@@ -426,7 +446,70 @@ fn verify_picture_replacement(tmp: &Path) -> Result<()> {
     ensure!(session.doc.page(0)?.render(1.)? == original);
     session.undo(true)?;
     ensure!(session.doc.page(0)?.render(1.)? == result);
+    let icon = &targets[2];
+    let center = page.display(255., 110.);
+    ensure!(icon.contains(center) && icon.label().starts_with("벡터 그림"));
+    session.export_picture(0, icon, &exported)?;
+    let export = image::open(&exported)?.into_rgba8();
+    ensure!(
+        export.dimensions() == (40, 20) && export.get_pixel(20, 10).0 == [255, 128, 0, 255],
+        "회전된 벡터 그림을 원래 방향으로 내보내기"
+    );
+    let green = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        12,
+        6,
+        image::Rgb([0, 200, 80]),
+    ));
+    session.replace_picture(0, icon, &green)?;
+    let replaced = session.doc.page(0)?.render(1.)?;
+    ensure!(replaced.get_pixel(center.x as u32, center.y as u32).0[..3] == [0, 200, 80]);
+    let bounds = icon.bounds().expand(1.);
+    for (x, y, pixel) in result.enumerate_pixels() {
+        if !bounds.contains(pos2(x as f32, y as f32)) {
+            ensure!(
+                replaced.get_pixel(x, y) == pixel,
+                "공유 벡터 그림의 다른 배치 변경"
+            );
+        }
+    }
     Ok(())
+}
+
+pub struct NativeTimings {
+    wheel: bool,
+    start: std::time::Instant,
+    first: std::cell::Cell<Option<std::time::Instant>>,
+    ready: std::cell::Cell<Option<std::time::Instant>>,
+    close: std::cell::Cell<Option<std::time::Instant>>,
+}
+
+impl NativeTimings {
+    pub fn new(start: std::time::Instant, wheel: bool) -> Self {
+        Self {
+            wheel,
+            start,
+            first: Default::default(),
+            ready: Default::default(),
+            close: Default::default(),
+        }
+    }
+
+    pub fn finish(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        let closed = std::time::Instant::now();
+        let elapsed = |t: std::time::Instant| (t - self.start).as_secs_f64() * 1000.;
+        let mut report = std::fs::OpenOptions::new().append(true).open(path)?;
+        writeln!(
+            report,
+            "\nfirst_update_ms={:.2} first_base_draw_ms={:.2} close_to_return_ms={:.2}",
+            elapsed(self.first.get().context("missing first update")?),
+            elapsed(self.ready.get().context("missing first draw")?),
+            (closed - self.close.get().context("missing close")?).as_secs_f64() * 1000.
+        )?;
+        let result = std::fs::read_to_string(path)?;
+        ensure!(!result.starts_with("FAIL:"), "{result}");
+        Ok(())
+    }
 }
 
 pub struct WindowCheck {
@@ -436,9 +519,22 @@ pub struct WindowCheck {
     workspace: bool,
     stage: u8,
     captured: bool,
+    zoom: Option<std::rc::Rc<NativeTimings>>,
+    wheel_target: Option<usize>,
+    missed: Vec<usize>,
+    slow_inputs: Vec<(usize, u128, u128, u128)>,
+    max_ui: u128,
+    last_ui: u128,
+    last_frame: Option<std::time::Instant>,
+    frame_times: Vec<std::time::Duration>,
 }
 impl WindowCheck {
-    pub fn new(app: crate::app::App, output: std::path::PathBuf, workspace: bool) -> Self {
+    pub fn new(
+        app: crate::app::App,
+        output: std::path::PathBuf,
+        workspace: bool,
+        zoom: Option<std::rc::Rc<NativeTimings>>,
+    ) -> Self {
         Self {
             app,
             output,
@@ -446,14 +542,179 @@ impl WindowCheck {
             workspace,
             stage: 0,
             captured: false,
+            zoom,
+            wheel_target: None,
+            missed: Vec::new(),
+            slow_inputs: Vec::new(),
+            max_ui: 0,
+            last_ui: 0,
+            last_frame: None,
+            frame_times: Vec::new(),
         }
     }
 }
 impl eframe::App for WindowCheck {
+    fn raw_input_hook(&mut self, _: &eframe::egui::Context, input: &mut eframe::egui::RawInput) {
+        use eframe::egui::{Event, Modifiers, MouseWheelUnit};
+        let Some(timer) = &self.zoom else {
+            return;
+        };
+        if !timer.wheel
+            || timer.close.get().is_some()
+            || !timer
+                .ready
+                .get()
+                .is_some_and(|t| t.elapsed().as_millis() >= 500)
+            || self.last_frame.is_some()
+        {
+            return;
+        }
+        let Some(delta) = crate::app::wheel_samples().nth(self.frame_times.len()) else {
+            return;
+        };
+        let (page, count, _) = self.app.probe_page();
+        self.wheel_target = Some(
+            page.saturating_add_signed(-delta as isize)
+                .min(count.saturating_sub(1)),
+        );
+        input.events.push(Event::PointerMoved(pos2(650., 350.)));
+        input.events.push(Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0., delta),
+            modifiers: Modifiers::NONE,
+        });
+    }
     fn update(&mut self, ctx: &eframe::egui::Context, frame: &mut eframe::Frame) {
         use eframe::egui::{Event, ViewportCommand};
+        if let Some(probe) = &self.zoom {
+            if probe.first.get().is_none() {
+                probe.first.set(Some(std::time::Instant::now()));
+            }
+        }
+        let ui_begin = std::time::Instant::now();
         self.app.update(ctx, frame);
+        if self.zoom.is_some() && std::env::var_os("SIMPLEPDF_TRACE_PAINT").is_some() {
+            use eframe::egui::{self, Id, LayerId, Order, PaintCallback};
+            let idx = self.frames;
+            let rect = ctx.screen_rect();
+            let tex = self.app.probe_texture();
+            let start = std::time::Instant::now();
+            for (order, stage) in [(Order::Background, "upload"), (Order::Debug, "draw")] {
+                let cb = eframe::egui_glow::CallbackFn::new(move |_, _| {
+                    if idx < 5 || start.elapsed().as_millis() > 30 {
+                        eprintln!(
+                            "frame={idx} {stage} after update {:?} {tex:?}",
+                            start.elapsed()
+                        );
+                    }
+                });
+                let painter = ctx.layer_painter(LayerId::new(order, Id::new(stage)));
+                painter.add(egui::Shape::Callback(PaintCallback {
+                    rect,
+                    callback: std::sync::Arc::new(cb),
+                }));
+            }
+        }
+        if self.app.opening_document() {
+            return;
+        }
         self.frames += 1;
+        if let Some(probe) = &self.zoom {
+            if probe.close.get().is_some() {
+                return;
+            }
+            let now = std::time::Instant::now();
+            if probe.ready.get().is_none() {
+                probe.ready.set(Some(now));
+                eprintln!(
+                    "window={:?} ppp={} first_texture={:?}",
+                    ctx.screen_rect().size(),
+                    ctx.pixels_per_point(),
+                    self.app.probe_texture()
+                );
+            }
+            if probe.wheel {
+                let mut failure = (self.app.probe_page().1 == 0)
+                    .then(|| "wheel probe requires a PDF page".to_owned());
+                if let Some(target) = self.wheel_target.take() {
+                    let (at, _, has_texture) = self.app.probe_page();
+                    if self.frame_times.len() < 4 {
+                        eprintln!("page={} texture={:?}", at + 1, self.app.probe_texture());
+                    }
+                    if at != target {
+                        failure = Some(format!("expected {} got {}", target + 1, at + 1));
+                    }
+                    if !has_texture {
+                        self.missed.push(at + 1);
+                    }
+                    self.last_ui = ui_begin.elapsed().as_micros();
+                    self.max_ui = self.max_ui.max(self.last_ui);
+                    self.last_frame = Some(now);
+                } else if let Some(last) = self.last_frame.take() {
+                    if (now - last).as_millis() > 32 {
+                        self.slow_inputs.push((
+                            self.frame_times.len() + 1,
+                            (now - last).as_millis(),
+                            self.last_ui,
+                            ui_begin.elapsed().as_micros(),
+                        ));
+                    }
+                    self.frame_times.push(now - last);
+                }
+                let count = self.frame_times.len();
+                if count == crate::app::wheel_samples().count() || failure.is_some() {
+                    self.frame_times.sort_unstable();
+                    let report = failure.map_or_else(|| format!(
+                        "native_wheel={count} missing={} next_frame_median={:?} p95={:?} max={:?} over_32ms={} missing_pages={:?} max_input_us={} slow_index_ms_input_us_followup_us={:?}",
+                        self.missed.len(), self.frame_times[count / 2], self.frame_times[(95 * count).div_ceil(100) - 1],
+                        self.frame_times[count-1], self.slow_inputs.len(), self.missed, self.max_ui, self.slow_inputs
+                    ), |why| format!("FAIL: {why}"));
+                    std::fs::write(&self.output, report).expect("wheel report");
+                    probe.close.set(Some(now));
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                } else {
+                    ctx.request_repaint();
+                }
+                return;
+            }
+            if let Some(last) = self.last_frame.replace(now) {
+                if (now - last).as_millis() > 24 {
+                    eprintln!(
+                        "slow frame {}: total={:?} ui={:?}",
+                        self.frames,
+                        now - last,
+                        now - ui_begin
+                    );
+                }
+                self.frame_times.push(now - last);
+            }
+            let scales = [0.7, 0.85, 1., 1.25, 1.5, 2., 3., 2.5, 1.8, 1.2];
+            let result = self
+                .app
+                .verify_zoom_step(scales[(self.frames as usize - 1) % scales.len()]);
+            if result.is_err() || self.frame_times.len() == 100 {
+                let first_interval = self.frame_times.first().copied().unwrap_or_default();
+                let later_max = self
+                    .frame_times
+                    .iter()
+                    .skip(1)
+                    .max()
+                    .copied()
+                    .unwrap_or_default();
+                self.frame_times.sort_unstable();
+                let report = match result {
+                    Err(e) => format!("FAIL: {e:#}"),
+                    Ok(()) => format!("100 native frame intervals, median {:?}, p95 {:?}, max {:?}, first_interval={first_interval:?} subsequent_max={later_max:?}",
+                        self.frame_times[50], self.frame_times[94], self.frame_times[99]),
+                };
+                std::fs::write(&self.output, report).expect("write zoom probe");
+                probe.close.set(Some(std::time::Instant::now()));
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            } else {
+                ctx.request_repaint();
+            }
+            return;
+        }
         if self.workspace {
             let mut result = self
                 .app

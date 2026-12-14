@@ -182,11 +182,100 @@ fn tab_strip(ui: &mut Ui, area: Rect, labels: &[TabLabel], active: usize) -> Opt
     action
 }
 
+fn can_open_document(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        || crate::hwpx::is_hwpx(path)
+}
+
+pub(crate) struct FileImport {
+    path: PathBuf,
+    password: String,
+    read: std::sync::mpsc::Receiver<Result<ReadDocument>>,
+    viewport: Option<std::sync::mpsc::Sender<(Vec2, usize)>>,
+}
+
+impl FileImport {
+    fn start(
+        path: PathBuf,
+        password: &str,
+        open_paths: Vec<PathBuf>,
+        window: Option<(egui::Context, Vec2)>,
+    ) -> Result<Self> {
+        let source = path.clone();
+        // Keep the old tab visible while the new document's first image is
+        // prepared on the reader thread at the current window's physical size.
+        let (viewport, target) = std::sync::mpsc::channel();
+        let (viewport, repaint) = if let Some((ctx, size)) = window {
+            let pixels = (size - vec2(12., 8.)).max(Vec2::splat(1.)) * ctx.pixels_per_point();
+            let _ = viewport.send((pixels, ctx.input(|i| i.max_texture_side)));
+            (None, Some(ctx))
+        } else {
+            (Some(viewport), None)
+        };
+        let (send, read) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("document-read".into())
+            .spawn(move || {
+                let aliases = if open_paths.is_empty() {
+                    Vec::new()
+                } else {
+                    let canonical = source.canonicalize().ok();
+                    open_paths
+                        .into_iter()
+                        .filter(|p| canonical.is_some() && p.canonicalize().ok() == canonical)
+                        .collect()
+                };
+                let result = std::fs::read(&source)
+                    .with_context(|| format!("{} 읽기 실패", source.display()))
+                    .map(|bytes| {
+                        let mut cover = None;
+                        let bytes = if aliases.is_empty()
+                            && !crate::hwpx::is_hwpx(&source)
+                            && crate::screen_cover::candidate(&bytes)
+                        {
+                            let data = std::sync::Arc::new(bytes);
+                            cover = std::panic::catch_unwind(|| {
+                                crate::screen_cover::prepare(data.clone(), target)
+                            })
+                            .ok()
+                            .and_then(Result::ok);
+                            std::sync::Arc::unwrap_or_clone(data)
+                        } else {
+                            bytes
+                        };
+                        ReadDocument {
+                            bytes,
+                            aliases,
+                            cover,
+                        }
+                    });
+                let _ = send.send(result);
+                if let Some(ctx) = repaint {
+                    ctx.request_repaint();
+                }
+            })?;
+        Ok(FileImport {
+            path,
+            password: password.into(),
+            read,
+            viewport,
+        })
+    }
+}
+
+struct ReadDocument {
+    bytes: Vec<u8>,
+    cover: Option<crate::screen_cover::Cover>,
+    aliases: Vec<PathBuf>,
+}
+
 pub struct App {
     tabs: Vec<DocumentTab>,
     active: usize,
     next_id: u64,
     pending: VecDeque<PathBuf>,
+    file_import: Option<FileImport>,
     full: bool,
     closing: bool,
     floating: Vec<FloatingTab>,
@@ -195,10 +284,40 @@ pub struct App {
     split: Option<[u64; 2]>,
     split_ratio: f32,
     split_sync_scroll: bool,
+    last_title: String,
     pub(crate) inbox: Option<crate::instance::Inbox>,
 }
 
 impl App {
+    pub(crate) fn verify_zoom_step(&mut self, zoom: f32) -> Result<()> {
+        let tab = &mut self.tabs[self.active];
+        ensure!(
+            tab.error.is_empty() && tab.doc.is_some() && tab.surfaces.contains_key(&tab.page),
+            "zoom probe requires a visible PDF page"
+        );
+        tab.change_zoom(zoom);
+        Ok(())
+    }
+
+    pub(crate) fn opening_document(&self) -> bool {
+        let tab = &self.tabs[self.active];
+        tab.error.is_empty()
+            && tab.prompt.is_none()
+            && (self.file_import.is_some() || !self.pending.is_empty() || tab.opening_preview)
+    }
+
+    pub(crate) fn preload_first(paths: &[PathBuf]) -> Option<FileImport> {
+        FileImport::start(std::path::absolute(paths.first()?).ok()?, "", vec![], None).ok()
+    }
+
+    pub(crate) fn with_preload(mut self, preload: Option<FileImport>) -> Self {
+        if preload.is_some() {
+            self.pending.pop_front();
+            self.file_import = preload;
+        }
+        self
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>) -> Self {
         let ctx = &cc.egui_ctx;
         ctx.set_visuals(Visuals::light());
@@ -225,6 +344,7 @@ impl App {
             active: 0,
             next_id: 1,
             pending: paths.into(),
+            file_import: None,
             full: false,
             closing: false,
             floating: vec![],
@@ -233,6 +353,7 @@ impl App {
             split: None,
             split_ratio: 0.5,
             split_sync_scroll: false,
+            last_title: String::new(),
             inbox: None,
         }
     }
@@ -241,9 +362,12 @@ impl App {
         if index >= self.tabs.len() || index == self.active {
             return;
         }
-        // Hidden tabs retain document/edit/search state but release their GPU pages.
+        // Retain the current view of only the most recently hidden tab.
         let previous = self.tabs[self.active].id;
         let next = self.tabs[index].id;
+        if self.tabs[index].hwpx.is_some() {
+            self.split = None;
+        }
         if let Some(pair) = &mut self.split {
             if !pair.contains(&next) {
                 if let Some(slot) = pair.iter_mut().find(|item| **item == previous) {
@@ -252,11 +376,16 @@ impl App {
             }
         }
         let still_visible = self.split.is_some_and(|pair| pair.contains(&previous));
-        let old = &mut self.tabs[self.active];
         if !still_visible {
-            old.surfaces.clear();
+            for (i, tab) in self.tabs.iter_mut().enumerate() {
+                if i == self.active {
+                    tab.suspend_view();
+                } else if i != index && !self.split.is_some_and(|pair| pair.contains(&tab.id)) {
+                    tab.release_page_textures();
+                }
+            }
         }
-        old.drag = None;
+        self.tabs[self.active].drag = None;
         ctx.memory_mut(|m| {
             if let Some(id) = m.focused() {
                 m.surrender_focus(id);
@@ -270,7 +399,12 @@ impl App {
     }
 
     fn add(&mut self, doc: Session, ctx: &egui::Context) {
-        if self.tabs[self.active].doc.is_some() {
+        self.prepare_tab(ctx);
+        self.tabs[self.active].install_doc(doc);
+    }
+
+    fn prepare_tab(&mut self, ctx: &egui::Context) {
+        if self.tabs[self.active].occupied() {
             let current = &self.tabs[self.active];
             let mut tab = DocumentTab::new(self.next_id, current.base_fonts.clone());
             self.next_id += 1;
@@ -278,38 +412,99 @@ impl App {
             self.tabs.push(tab);
             self.select(self.tabs.len() - 1, ctx);
         }
-        self.tabs[self.active].install_doc(doc);
+    }
+
+    fn focus_open_document(
+        &mut self,
+        matches: impl Fn(&PathBuf) -> bool,
+        ctx: &egui::Context,
+    ) -> bool {
+        if let Some(floating) = self
+            .floating
+            .iter()
+            .find(|f| f.tab.path().is_some_and(&matches))
+        {
+            ctx.send_viewport_cmd_to(floating.viewport(), ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(floating.viewport(), ViewportCommand::Focus);
+            return true;
+        }
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.path().is_some_and(&matches))
+        {
+            self.select(i, ctx);
+            return true;
+        }
+        false
     }
 
     fn open_path(&mut self, path: PathBuf, password: &str, ctx: &egui::Context) -> Result<()> {
         let path = std::path::absolute(path)?;
-        let canonical = path.canonicalize()?;
-        if let Some(floating) = self.floating.iter().find(|f| {
-            f.tab
-                .doc
-                .as_ref()
-                .and_then(|s| s.path.as_ref())
-                .is_some_and(|p| p == &path || p.canonicalize().ok().as_ref() == Some(&canonical))
-        }) {
-            ctx.send_viewport_cmd_to(floating.viewport(), ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd_to(floating.viewport(), ViewportCommand::Focus);
+        if self.focus_open_document(|p| p == &path, ctx) {
             return Ok(());
         }
-        if let Some(i) = self.tabs.iter().position(|t| {
-            t.doc
-                .as_ref()
-                .and_then(|s| s.path.as_ref())
-                .is_some_and(|p| p == &path || p.canonicalize().ok().as_ref() == Some(&canonical))
-        }) {
-            self.select(i, ctx);
+        let open_paths: Vec<_> = self
+            .tabs
+            .iter()
+            .chain(self.floating.iter().map(|f| &f.tab))
+            .filter_map(|tab| tab.path().cloned())
+            .collect();
+        let tab = &self.tabs[self.active];
+        let size = if tab.view.is_positive() {
+            tab.view.size()
+        } else {
+            ctx.screen_rect().size()
+                - vec2(if tab.book { OUTLINE_WIDTH } else { 0. }, TOOLBAR_HEIGHT)
+        };
+        self.file_import = Some(FileImport::start(
+            path,
+            password,
+            open_paths,
+            Some((ctx.clone(), size)),
+        )?);
+        Ok(())
+    }
+
+    fn finish_open(
+        &mut self,
+        import: FileImport,
+        read: ReadDocument,
+        ctx: &egui::Context,
+    ) -> Result<()> {
+        let FileImport { path, password, .. } = import;
+        if self.focus_open_document(|p| p == &path || read.aliases.contains(p), ctx) {
             return Ok(());
         }
-        match Session::open(std::fs::read(&path)?, Some(path.clone()), password.into()) {
-            Ok(doc) => self.add(doc, ctx),
+        let bytes = read.bytes;
+        if crate::hwpx::is_hwpx(&path) {
+            let editor = crate::hwpx_editor::Editor::open(path, bytes)?;
+            self.prepare_tab(ctx);
+            self.split = None;
+            self.tabs[self.active].hwpx = Some(editor);
+            return Ok(());
+        }
+        let retry = !password.is_empty();
+        match Session::open(bytes, Some(path.clone()), password) {
+            Ok(doc) => {
+                self.add(doc, ctx);
+                let tab = &mut self.tabs[self.active];
+                tab.opening_preview = true;
+                if let Some(cover) = read.cover {
+                    if let Some(ready) = cover.ready {
+                        let max_side = ctx.input(|i| i.max_texture_side);
+                        if ready.request.pixels.iter().all(|n| *n <= max_side) {
+                            tab.page_sizes.insert(0, ready.page_size.unwrap());
+                            tab.apply_rendered_page(ctx, ready, &[]);
+                        }
+                    }
+                    tab.display_cover = Some(cover.source);
+                }
+            }
             Err(e) if e.to_string().contains("암호") => {
                 let tab = &mut self.tabs[self.active];
                 tab.ask(Prompt::Password(path), "");
-                if !password.is_empty() {
+                if retry {
                     tab.error = e.to_string();
                 }
             }
@@ -329,6 +524,8 @@ impl App {
         if !self.tabs[index].leave()? {
             return Ok(());
         }
+        self.tabs[index].render_worker = None;
+        self.tabs[index].discard_ahead();
         let closed = self.tabs[index].id;
         let sibling = self.remove_from_split(closed);
         if self.tabs.len() == 1 {
@@ -367,8 +564,7 @@ impl App {
         let start = self.active;
         for offset in 0..self.tabs.len() {
             let i = (start + offset) % self.tabs.len();
-            if self.tabs[i].edit.is_some() || self.tabs[i].doc.as_ref().is_some_and(Session::dirty)
-            {
+            if self.tabs[i].edit.is_some() || self.tabs[i].dirty() {
                 self.select(i, ctx);
                 if !self.tabs[i].leave()? {
                     return Ok(false);
@@ -382,7 +578,7 @@ impl App {
         match cmd {
             Cmd::Open => {
                 if let Some(files) = rfd::FileDialog::new()
-                    .add_filter("PDF", &["pdf"])
+                    .add_filter("PDF · 한글(HWPX)", &["pdf", "hwpx"])
                     .pick_files()
                 {
                     self.pending.extend(files);
@@ -392,6 +588,15 @@ impl App {
                 Session::open(Document::blank()?.bytes()?, None, String::new())?,
                 ctx,
             ),
+            Cmd::HwpxToPdf => {
+                let h = self.tabs[self.active]
+                    .hwpx
+                    .as_mut()
+                    .context("한글 문서를 먼저 열어 주세요.")?;
+                h.finish()?;
+                let pdf = Session::open(h.core.render_document_pdf_native()?, None, String::new())?;
+                self.add(pdf, ctx);
+            }
             Cmd::Unlock(path, pass) => self.open_path(path, &pass, ctx)?,
             Cmd::SelectTab(i) => self.select(i, ctx),
             Cmd::DetachTab(i) => self.detach(i, None, ctx)?,
@@ -415,12 +620,19 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The first native frame knows the actual monitor DPI. Extraction
+        // already runs in parallel and only the final raster needs this size.
+        if let Some(tx) = self.file_import.as_mut().and_then(|i| i.viewport.take()) {
+            let bounds = ctx.screen_rect().size() - vec2(OUTLINE_WIDTH + 12., TOOLBAR_HEIGHT + 8.);
+            let _ = tx.send((bounds * ctx.pixels_per_point(), ctx.input(|i| i.max_texture_side)));
+        }
+        if self.closing { return; }
         self.pending.extend(ctx.input(|i| {
             i.raw
                 .dropped_files
                 .iter()
                 .filter_map(|f| f.path.as_ref())
-                .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")))
+                .filter(|p| can_open_document(p))
                 .cloned()
                 .collect::<Vec<_>>()
         }));
@@ -438,7 +650,14 @@ impl eframe::App for App {
                         self.active = 0;
                         self.rejoin(id, ctx);
                     } else {
+                        // All save prompts succeeded. Stop speculative decoding
+                        // before the UI releases document handles and the GL context.
                         self.closing = true;
+                        for tab in &mut self.tabs {
+                            tab.render_worker = None;
+                            tab.discard_ahead();
+                        }
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                         return;
                     }
                 }
@@ -459,14 +678,41 @@ impl eframe::App for App {
                 Ok(false) => {}
             }
         }
-        if self.tabs[self.active].prompt.is_none() && self.tabs[self.active].error.is_empty() {
-            if let Some(path) = self.pending.pop_front() {
-                if let Err(e) = self.open_path(path, "", ctx) {
-                    self.tabs[self.active].error = e.to_string();
+        if !self.tabs[self.active].workspace_open()
+            && self.tabs[self.active].prompt.is_none()
+            && self.tabs[self.active].error.is_empty()
+        {
+            if let Some(import) = &self.file_import {
+                use std::sync::mpsc::TryRecvError;
+                let result = match import.read.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(8));
+                        None
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        Some(Err(anyhow::anyhow!("문서 읽기가 중단되었습니다.")))
+                    }
+                };
+                if let Some(result) = result {
+                    let import = self.file_import.take().unwrap();
+                    if let Err(e) = result.and_then(|bytes| self.finish_open(import, bytes, ctx)) {
+                        self.tabs[self.active].error = format!("{e:#}");
+                    }
+                    ctx.request_repaint();
                 }
-                ctx.request_repaint();
+            } else if !self.tabs[self.active].opening_preview {
+                if let Some(path) = self.pending.pop_front() {
+                    if let Err(e) = self.open_path(path, "", ctx) {
+                        self.tabs[self.active].error = format!("{e:#}");
+                    }
+                    ctx.request_repaint();
+                }
             }
-            if self.tabs[self.active].prompt.is_none() && self.tabs[self.active].error.is_empty() {
+            if !self.tabs[self.active].workspace_open()
+                && self.tabs[self.active].prompt.is_none()
+                && self.tabs[self.active].error.is_empty()
+            {
                 let cmd = ctx.input_mut(|i| {
                     if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Tab) {
                         Some(Cmd::SelectTab(
@@ -513,7 +759,7 @@ impl eframe::App for App {
         };
         let tab = &mut self.tabs[drawn];
         let command = tab.cmd.take();
-        if tab.prompt.is_none() && tab.error.is_empty() {
+        if !tab.workspace_open() && tab.prompt.is_none() && tab.error.is_empty() {
             if let Some(cmd) = command {
                 if let Err(e) = self.dispatch(cmd, ctx) {
                     self.tabs[self.active].error = e.to_string();
@@ -524,12 +770,40 @@ impl eframe::App for App {
         if let Some(index) = pane_clicked {
             if self.split_panes().is_some() && index < self.tabs.len() && index != self.active {
                 self.select(index, ctx);
-                ctx.memory_mut(|m| m.request_focus(self.tabs[index].canvas_id()));
+                let tab = &self.tabs[index];
+                let focus = if tab.edit.is_some() {
+                    Id::new(("inline_text", tab.id))
+                } else {
+                    tab.canvas_id()
+                };
+                ctx.memory_mut(|m| m.request_focus(focus));
             }
         }
         self.finish_tab_drag(ctx);
         self.draw_floating(ctx);
-        ctx.send_viewport_cmd(ViewportCommand::Title(self.tabs[self.active].title()));
+        if let Some(import) = &self.file_import {
+            let name = import
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            Area::new(Id::new("document_open_progress"))
+                .anchor(Align2::CENTER_TOP, vec2(0., 43.))
+                .show(ctx, |ui| {
+                    Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("{name} 여는 중"));
+                        });
+                    });
+                });
+            ctx.request_repaint_after(Duration::from_millis(180));
+        }
+        let title = self.tabs[self.active].title();
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ctx.send_viewport_cmd(ViewportCommand::Title(title));
+        }
     }
 }
 
@@ -601,10 +875,19 @@ pub fn verify_tabs_and_outline(first: &Path, other: &Path) -> Result<()> {
         vec![first.into(), other.into()],
         Modifiers::NONE,
     );
-    tick(&mut app, vec![], vec![], Modifiers::NONE);
-    tick(&mut app, vec![], vec![], Modifiers::NONE);
     ensure!(
-        app.tabs.len() == 2 && app.active == 1 && app.tabs[1].view.top() == 40.,
+        app.file_import.is_some() && app.tabs[0].doc.is_none(),
+        "파일을 읽는 동안 먼저 창을 표시"
+    );
+    let start = Instant::now();
+    let mut first_visible = false;
+    while app.opening_document() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+        tick(&mut app, vec![], vec![], Modifiers::NONE);
+        first_visible |= app.tabs.len() == 1 && app.tabs[0].surfaces.contains_key(&0);
+    }
+    ensure!(
+        first_visible && app.tabs.len() == 2 && app.active == 1 && app.tabs[1].view.top() == 40.,
         "복수 드롭 및 한 줄 헤더"
     );
     let click = |pt: Pos2, down: bool| {
@@ -618,6 +901,7 @@ pub fn verify_tabs_and_outline(first: &Path, other: &Path) -> Result<()> {
             },
         ]
     };
+    let saved_texture = app.tabs[0].surfaces.get(&0).context("숨겨진 탭 본문")?.id();
     let tab = ctx
         .read_response(Id::new(("document_tab", 0usize)))
         .context("첫 번째 탭")?
@@ -627,6 +911,8 @@ pub fn verify_tabs_and_outline(first: &Path, other: &Path) -> Result<()> {
         tick(&mut app, click(tab, down), vec![], Modifiers::NONE);
     }
     ensure!(app.active == 0, "탭 클릭");
+    ensure!(app.tabs[0].surfaces.get(&0).is_some_and(|t| t.id() == saved_texture),
+        "이전 탭 복귀 시 원래 해상도 유지");
     let a = &mut app.tabs[0];
     a.change_zoom(1.5);
     a.find.query = "문서별 검색".into();
@@ -637,7 +923,6 @@ pub fn verify_tabs_and_outline(first: &Path, other: &Path) -> Result<()> {
         Some(Rect::from_min_size(pos2(50., 50.), vec2(150., 40.))),
     )?;
     a.edit.as_mut().unwrap().text = "미완료 편집".into();
-    a.update_preview();
     let key = |k, mods| {
         vec![Event::Key {
             key: k,
@@ -672,7 +957,7 @@ pub fn verify_tabs_and_outline(first: &Path, other: &Path) -> Result<()> {
                 .edit
                 .as_ref()
                 .is_some_and(|e| e.text == "미완료 편집")
-            && app.tabs[0].preview.is_some(),
+            && app.tabs[0].has_pending_edit(),
         "다시 연 탭의 편집과 보기 복원"
     );
     app.tabs[0].commit()?;
@@ -707,5 +992,209 @@ pub fn verify_tabs_and_outline(first: &Path, other: &Path) -> Result<()> {
         app.tabs.len() == 1 && app.tabs[0].doc.is_none(),
         "마지막 탭 닫기"
     );
+    Ok(())
+}
+
+#[test]
+fn hwpx_scrolls_across_pages_and_jumps_to_last() -> Result<()> {
+    let mut core = rhwp::DocumentCore::new_empty();
+    core.create_blank_document_native()?;
+    for page in 0..3 {
+        core.insert_text_native(0, page, 0, "한글 문서")?;
+        if page < 2 {
+            core.insert_page_break_native(0, page, 5)?;
+        }
+    }
+    let (path, bytes) = if let Some(path) = std::env::var_os("SIMPLEPDF_HWPX_PAGING_SAMPLE") {
+        let path = PathBuf::from(path);
+        let bytes = std::fs::read(&path)?;
+        (path, bytes)
+    } else {
+        (PathBuf::from("세 쪽.hwpx"), core.export_hwpx_native()?)
+    };
+    let ctx = egui::Context::default();
+    let mut tab = DocumentTab::new(7, FontDefinitions::default());
+    tab.hwpx = Some(crate::hwpx_editor::Editor::open(path, bytes)?);
+    let count = tab.count();
+    eprintln!("HWPX physical pages = {count}");
+    assert!(count >= 3, "쪽 나눔 인식");
+    let frame = |tab: &mut DocumentTab, events: Vec<Event>| {
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 740.))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| tab.draw(ctx, &[], 0, &mut false));
+        assert!(tab.error.is_empty(), "{}", tab.error);
+    };
+    frame(&mut tab, vec![]);
+    let notch = |y: f32, modifiers: Modifiers| {
+        vec![
+            Event::PointerMoved(pos2(500., 400.)),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: vec2(0., y),
+                modifiers,
+            },
+        ]
+    };
+    let visible = |tab: &DocumentTab| {
+        let rect = ctx
+            .read_response(Id::new(("hwpx_hit", tab.id, tab.page)))
+            .unwrap()
+            .rect;
+        assert!(tab.view.contains_rect(rect));
+        assert!((rect.center() - tab.view.center()).length() < 1.);
+    };
+    visible(&tab);
+    frame(&mut tab, notch(-1., Modifiers::NONE));
+    assert_eq!(tab.page, 1, "창 맞춤에서 휠 한 칸당 한 쪽");
+    visible(&tab);
+    frame(&mut tab, notch(1., Modifiers::NONE));
+    assert_eq!(tab.page, 0);
+    tab.change_zoom(0.75);
+    frame(&mut tab, notch(-0.25, Modifiers::NONE));
+    assert_eq!(tab.page, 0);
+    for _ in 0..3 {
+        frame(&mut tab, notch(-0.25, Modifiers::NONE));
+    }
+    assert_eq!(tab.page, 1);
+    visible(&tab);
+    tab.execute(Cmd::Fit)?;
+    tab.go(0)?;
+    frame(&mut tab, notch(1., Modifiers::CTRL));
+    assert!(tab.zoom > 1. && tab.page == 0, "Ctrl+휠 확대");
+    let center = tab.pan.y;
+    frame(&mut tab, notch(-1., Modifiers::NONE));
+    assert!(
+        tab.pan.y < center && tab.page == 0,
+        "확대 시 쪽 안에서 스크롤"
+    );
+    for _ in 0..40 {
+        if tab.page > 0 {
+            break;
+        }
+        frame(&mut tab, notch(-1., Modifiers::NONE));
+    }
+    assert_eq!(tab.page, 1, "확대한 쪽의 끝에서 다음 쪽 진입");
+    assert!(tab.pan.y > 0., "다음 쪽의 위쪽부터 표시");
+    tab.execute(Cmd::Width)?;
+    frame(&mut tab, vec![]);
+    assert!((tab.content.x - tab.view.width() + 12.).abs() < 1.);
+    tab.execute(Cmd::Fit)?;
+    tab.go(0)?;
+    let wheel = || Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0., -115.),
+        modifiers: Modifiers::NONE,
+    };
+    for _ in 0..9 {
+        frame(
+            &mut tab,
+            vec![Event::PointerMoved(pos2(500., 400.)), wheel()],
+        );
+    }
+    for _ in 0..20 {
+        frame(&mut tab, vec![]);
+    }
+    assert!(
+        tab.page > 0 && tab.page < count,
+        "휠로 2쪽 이후로 이동, 현재 {} / {count}",
+        tab.page + 1
+    );
+    let screen = Rect::from_min_max(pos2(0., 80.), pos2(1000., 740.));
+    for i in 0..count {
+        tab.go(i)?;
+        frame(&mut tab, vec![]);
+        let paper = ctx
+            .read_response(Id::new(("hwpx_hit", tab.id, i)))
+            .context("쪽 그리기")?;
+        assert!(
+            screen.contains(paper.rect.center()),
+            "{}쪽이 화면에 표시되지 않았습니다",
+            i + 1
+        );
+        assert_eq!(tab.page_text, (i + 1).to_string());
+    }
+    tab.go(count - 1)?;
+    frame(&mut tab, vec![]);
+    frame(&mut tab, vec![]);
+    assert_eq!(tab.page_text, count.to_string());
+    tab.step(-1)?;
+    frame(&mut tab, vec![]);
+    assert_eq!(tab.page_text, (count - 1).to_string());
+    frame(
+        &mut tab,
+        vec![Event::Key {
+            key: Key::PageUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert_eq!(tab.page_text, (count - 2).to_string());
+    tab.go(0)?;
+    tab.hwpx.as_mut().unwrap().continuous = true;
+    frame(&mut tab, vec![]);
+    // A continuous viewport must paint both pages during a partial scroll.
+    let mut both = false;
+    for _ in 0..5 {
+        frame(
+            &mut tab,
+            vec![Event::PointerMoved(pos2(500., 400.)), wheel()],
+        );
+        both |= [0usize, 1].iter().all(|&i| {
+            ctx.read_response(Id::new(("hwpx_hit", tab.id, i)))
+                .is_some_and(|p| p.rect.intersect(screen).height() > 30.)
+        });
+    }
+    assert!(both, "쪽 경계에서 두 쪽이 함께 보여야 합니다");
+    Ok(())
+}
+
+#[test]
+fn dropped_hwpx_opens_editable_and_coexists_with_pdf_tabs() -> Result<()> {
+    use eframe::App as _;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("시험 문서.HWPX");
+    let mut original = rhwp::DocumentCore::new_empty();
+    original.create_blank_document_native()?;
+    original.insert_text_native(0, 0, 0, "한글 문서")?;
+    let hwpx = original.export_hwpx_native()?;
+    std::fs::write(&path, &hwpx)?;
+
+    let ctx = egui::Context::default();
+    let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), vec![]);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut input = RawInput::default();
+    input.dropped_files.push(DroppedFile {
+        path: Some(path.clone()),
+        ..Default::default()
+    });
+    let _ = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+    let start = Instant::now();
+    while app.file_import.is_some() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(60),
+            "HWPX 열기 시간 초과"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+        let _ = ctx.run(RawInput::default(), |ctx| app.update(ctx, &mut frame));
+    }
+
+    assert_eq!(app.tabs[0].title(), "시험 문서.HWPX");
+    app.open_path(path.clone(), "", &ctx)?;
+    assert!(app.file_import.is_none());
+    let editor = app.tabs[0].hwpx.as_mut().context("HWPX 탭")?;
+    assert!(!editor.dirty());
+    let pdf = Document::open(editor.core.render_document_pdf_native()?, "")?;
+    let text: String = pdf.page(0)?.layout()?.glyphs.iter().map(|g| g.ch).collect();
+    assert!(text.contains("한글"), "{text}");
+    app.dispatch(Cmd::New, &ctx)?;
+    assert_eq!(app.tabs.len(), 2);
+    app.open_path(path.clone(), "", &ctx)?;
+    assert_eq!(app.active, 0);
+    assert_eq!(std::fs::read(path)?, hwpx);
     Ok(())
 }

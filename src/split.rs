@@ -68,11 +68,36 @@ fn draw_split(
     } else {
         None
     };
+    let previous_mode = tabs[current].mode;
     if let Err(err) = tabs[current].shortcuts(ctx, full) {
         tabs[current].error = err.to_string();
     }
     if !*full {
         tabs[current].toolbar(ctx, titles, current);
+    }
+    // The shared editing tool must already be armed when the other canvas receives
+    // its first click. A suspended editor keeps ownership of its own draft.
+    let mode = tabs[current].mode;
+    let peer = &mut tabs[other];
+    if peer.edit.is_none() && peer.job.is_none() {
+        let next = if matches!(mode, Mode::Edit | Mode::EditImage)
+            && peer.mode != mode
+            && peer.doc.as_ref().is_some_and(|s| s.doc.editable())
+        {
+            Some(mode)
+        } else if matches!(previous_mode, Mode::Edit | Mode::EditImage)
+            && mode != previous_mode
+            && peer.mode == previous_mode
+        {
+            Some(Mode::View)
+        } else {
+            None
+        };
+        if let Some(next) = next {
+            if let Err(err) = peer.choose_mode(next) {
+                peer.error = err.to_string();
+            }
+        }
     }
     if tabs[current].book {
         tabs[current].bookmarks(ctx);
@@ -82,7 +107,9 @@ fn draw_split(
     }
 
     let mut selected = None;
-    let modal = tabs[current].prompt.is_some() || !tabs[current].error.is_empty();
+    let modal = tabs[current].prompt.is_some()
+        || tabs[current].workspace_open()
+        || !tabs[current].error.is_empty();
     CentralPanel::default()
         .frame(Frame::NONE.fill(Color32::from_gray(231)))
         .show(ctx, |ui| {
@@ -123,12 +150,19 @@ fn draw_split(
             // Widget focus and the global toolbar still belong to the previously active
             // document until the owner applies the returned press. The clicked pane gets
             // its own canvas gestures immediately.
-            let pressed = !modal
+            let activate = !modal
                 && ctx.input(|i| {
-                    i.pointer.button_pressed(PointerButton::Primary)
-                        || i.pointer.button_pressed(PointerButton::Secondary)
+                    // Keep the page under the pointer until the edit click completes.
+                    // Activating on press could resize the canvas between press and release
+                    // if the two tabs have different bookmarks or properties panels.
+                    let primary = if matches!(mode, Mode::Edit | Mode::EditImage) {
+                        i.pointer.button_clicked(PointerButton::Primary)
+                    } else {
+                        i.pointer.button_pressed(PointerButton::Primary)
+                    };
+                    primary || i.pointer.button_pressed(PointerButton::Secondary)
                 });
-            if pressed {
+            if activate {
                 if let Some(pos) = ctx.pointer_interact_pos() {
                     if !handle.contains(pos) {
                         if left_rect.contains(pos) && left != current {
@@ -138,6 +172,10 @@ fn draw_split(
                         }
                     }
                 }
+            }
+            if !modal && ctx.input(|i| i.pointer.button_released(PointerButton::Primary))
+                && tabs[other].mode == Mode::Edit && tabs[other].drag.is_some() {
+                selected = Some(other);
             }
             let active = selected.unwrap_or(current);
             let level = if divider.hovered() || divider.dragged() {
@@ -150,7 +188,7 @@ fn draw_split(
 
             let vertical_wheel = !modal && *sync_scroll && !changed && ctx.input(|i| {
                 i.events.iter().any(|event| matches!(event, Event::MouseWheel {delta, modifiers, ..}
-                    if delta.y.abs() > f32::EPSILON && !modifiers.ctrl && !modifiers.command))
+                    if delta.y.abs() > f32::EPSILON && !modifiers.ctrl && !modifiers.command && !modifiers.shift))
             });
             let wheel_source = vertical_wheel.then(|| ctx.pointer_hover_pos()).flatten()
                 .and_then(|pos| if left_rect.contains(pos) { Some(left) }
