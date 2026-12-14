@@ -56,8 +56,10 @@ function Install-Update {
         if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $env:SIMPLEPDF_UPDATE_SHA256) {
             throw 'The SimplePDF installer changed before installation.'
         }
-        $result = Start-Process -FilePath $setup -WorkingDirectory $folder -WindowStyle Hidden -Wait -PassThru `
+        $result = Start-Process -FilePath $setup -WorkingDirectory $folder -WindowStyle Hidden -PassThru `
             -ArgumentList '/AUTOUPDATE=1','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCLOSEAPPLICATIONS',$logArgument
+        # Setup relaunches the viewer, so wait only for the installer process.
+        $result.WaitForExit()
         if ($result.ExitCode -ne 0 -or (Get-InstalledVersion) -ne $version) {
             throw "SimplePDF update failed (setup exit code $($result.ExitCode)). See $log"
         }

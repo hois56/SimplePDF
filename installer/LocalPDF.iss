@@ -4,7 +4,7 @@
 #ifndef ProjectDir
   #error ProjectDir is required
 #endif
-#define AppVersion "1.1.23"
+#define AppVersion "1.1.24"
 
 [Setup]
 AppId={{6F40E14D-6239-463D-9006-D027C4FF2139}
@@ -114,6 +114,7 @@ Type: files; Name: "{userprograms}\로컬 PDF\PDF 기본 앱 설정.lnk"
 Type: dirifempty; Name: "{userprograms}\로컬 PDF"
 
 [Run]
+Filename: "{app}\SimplePDF.exe"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser; Check: IsAutoUpdate
 Filename: "ms-settings:defaultapps?registeredAppUser=SimplePDF"; Description: "PDF 기본 앱 설정 열기"; Flags: shellexec postinstall skipifsilent
 Filename: "{app}\SimplePDF.exe"; Description: "SimplePDF 실행"; Flags: nowait postinstall skipifsilent unchecked
 

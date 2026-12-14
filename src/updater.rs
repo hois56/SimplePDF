@@ -1,6 +1,6 @@
 //! Background release checks and installer handoff after a confirmed viewer exit.
 use anyhow::{ensure, Context as _, Result};
-use eframe::egui::{self, Align2, Area, Frame, Id, Order, ViewportCommand};
+use eframe::egui::{self, Id, Modal, ViewportCommand};
 use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
@@ -51,26 +51,27 @@ impl Updater {
             }
         }
         if let Some(update) = &self.ready {
-            let mut skip = false;
-            Area::new(Id::new("simplepdf_update_notice"))
-                .anchor(Align2::RIGHT_BOTTOM, [-16., -16.])
-                .order(Order::Foreground)
-                .show(ctx, |ui| {
-                    Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.strong(format!("SimplePDF {} 업데이트", update.version));
-                        ui.label("열려 있는 SimplePDF 창을 모두 닫으면 자동으로 설치합니다.");
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(can_close, egui::Button::new("닫고 지금 설치"))
-                                .clicked()
-                            {
-                                ctx.send_viewport_cmd(ViewportCommand::Close);
-                            }
-                            skip = ui.button("이번 실행 건너뛰기").clicked();
-                        });
-                    });
-                });
-            if skip {
+            let notice = Modal::new(Id::new("simplepdf_update_notice")).show(ctx, |ui| {
+                ui.set_width(360.);
+                ui.heading(format!("SimplePDF {} 업데이트", update.version));
+                ui.add_space(6.);
+                ui.label("SimplePDF 창을 모두 닫으면 업데이트를 설치하고 새 버전을 다시 엽니다.");
+                if !can_close {
+                    ui.label("지금 설치하려면 분리된 창을 먼저 닫아 주세요.");
+                }
+                ui.add_space(10.);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(can_close, egui::Button::new("지금 설치하고 다시 열기"))
+                        .clicked()
+                    {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                    ui.button("이번 실행 건너뛰기").clicked()
+                })
+                .inner
+            });
+            if notice.inner {
                 self.ready = None;
                 self.skipped = true;
             }
