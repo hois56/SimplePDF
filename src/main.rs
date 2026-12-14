@@ -20,6 +20,7 @@ mod security;
 mod session;
 mod tables;
 mod toolbar;
+mod updater;
 mod verify;
 use anyhow::{Context, Result};
 use std::{io::Read, path::PathBuf};
@@ -117,6 +118,7 @@ fn run() -> Result<()> {
             if let Some(inbox) = inbox {
                 inbox.watch(cc.egui_ctx.clone());
                 app.inbox = Some(inbox);
+                app.updater = Some(updater::Updater::new());
             }
             Ok(match shot {
                 Some(output) => Box::new(verify::WindowCheck::new(

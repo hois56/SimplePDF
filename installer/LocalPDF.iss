@@ -4,7 +4,7 @@
 #ifndef ProjectDir
   #error ProjectDir is required
 #endif
-#define AppVersion "1.1.19"
+#define AppVersion "1.1.23"
 
 [Setup]
 AppId={{6F40E14D-6239-463D-9006-D027C4FF2139}
@@ -20,7 +20,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.19041
 UsePreviousAppDir=no
-UninstallLogMode=new
+UninstallLogMode=append
+SetupMutex=SimplePDF.Setup.6F40E14D-6239-463D-9006-D027C4FF2139
 DisableWelcomePage=yes
 DisableDirPage=auto
 DisableProgramGroupPage=yes
@@ -53,7 +54,7 @@ Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "logs\*"; Flags: ignoreve
 [Icons]
 Name: "{userprograms}\SimplePDF\SimplePDF"; Filename: "{app}\SimplePDF.exe"; WorkingDir: "{app}"
 Name: "{userprograms}\SimplePDF\PDF 기본 앱 설정"; Filename: "{win}\explorer.exe"; Parameters: "ms-settings:defaultapps?registeredAppUser=SimplePDF"; IconFilename: "{app}\SimplePDF.exe"
-Name: "{userdesktop}\SimplePDF"; Filename: "{app}\SimplePDF.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userdesktop}\SimplePDF"; Filename: "{app}\SimplePDF.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Check: not IsAutoUpdate
 
 [Registry]
 #define OfficeVerb(Ext) "Software\Classes\SystemFileAssociations\." + Ext + "\shell\SimplePDF.ConvertToPDF"
@@ -139,11 +140,13 @@ begin
   else
     Params := 'Add-AppxPackage -Path .\SimplePDF.ExplorerMenu.msix -ExternalLocation (Get-Location).Path';
   Params := '-NoProfile -NonInteractive -Command "$ErrorActionPreference = ''Stop''; ' + Params + '"';
-  if (not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params,
-               ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode)) or (ExitCode <> 0) then begin
-    Log(Format('SimplePDF Explorer package operation failed (%d)', [ExitCode]));
-    if not Uninstalling then
-      SuppressibleMsgBox('Windows 11 탐색기 첫 메뉴에 PDF 변환을 등록하지 못했습니다. 패키지 서명 신뢰 여부와 Windows 앱 설치 정책을 확인하세요.', mbInformation, MB_OK, IDOK);
+  { The classic Explorer command is registered independently above. }
+  try
+    if (not ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params,
+               ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, nil)) or (ExitCode <> 0) then
+      Log(Format('SimplePDF Explorer package operation failed (%d)', [ExitCode]));
+  except
+    Log('SimplePDF Explorer package operation failed: ' + GetExceptionMessage);
   end;
 end;
 
@@ -152,9 +155,40 @@ begin
   if CurUninstallStep = usUninstall then ConfigureExplorerMenu(True);
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function IsAutoUpdate: Boolean;
 begin
-  Result := PrepareCleanReinstall;
+  Result := ExpandConstant('{param:AUTOUPDATE|0}') = '1';
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var OldPath, NewPath, InstalledExe: String; InstalledVersion, SetupVersion: Int64;
+    AutoUpdate: Boolean;
+begin
+  Result := '';
+  AutoUpdate := IsAutoUpdate;
+  OldPath := PriorInstallPath;
+  NewPath := CanonicalInstallPath(ExpandConstant('{app}'));
+  InstalledExe := AddBackslash(OldPath) + 'SimplePDF.exe';
+  if AutoUpdate then begin
+    if (OldPath = '') or IsLegacyInstallPath(OldPath) or (CompareText(OldPath, NewPath) <> 0) or
+       not GetPackedVersion(InstalledExe, InstalledVersion) or
+       not StrToVersion('{#AppVersion}.0', SetupVersion) or
+       (ComparePackedVersion(SetupVersion, InstalledVersion) <= 0) then begin
+      Result := '자동 업데이트를 적용할 기존 SimplePDF 설치를 확인할 수 없습니다.';
+      exit;
+    end;
+  end;
+  if OldPath = '' then exit;
+  if not AutoUpdate and (IsLegacyInstallPath(OldPath) or FileExists(AddBackslash(OldPath) + 'LocalPDF.exe')) then begin
+    Result := PrepareCleanReinstall;
+    exit;
+  end;
+  if CompareText(OldPath, NewPath) <> 0 then begin
+    Result := '재설치 폴더를 ' + OldPath + '로 지정해 주세요.';
+    exit;
+  end;
+  if not ApplicationFileAvailable(InstalledExe) then
+    Result := '열려 있는 SimplePDF를 저장하고 닫은 뒤 다시 설치해 주세요.';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

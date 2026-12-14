@@ -286,6 +286,7 @@ pub struct App {
     split_sync_scroll: bool,
     last_title: String,
     pub(crate) inbox: Option<crate::instance::Inbox>,
+    pub(crate) updater: Option<crate::updater::Updater>,
 }
 
 impl App {
@@ -355,6 +356,7 @@ impl App {
             split_sync_scroll: false,
             last_title: String::new(),
             inbox: None,
+            updater: None,
         }
     }
 
@@ -652,6 +654,9 @@ impl eframe::App for App {
                     } else {
                         // All save prompts succeeded. Stop speculative decoding
                         // before the UI releases document handles and the GL context.
+                        if let Some(updater) = &mut self.updater {
+                            updater.install_after_exit();
+                        }
                         self.closing = true;
                         for tab in &mut self.tabs {
                             tab.render_worker = None;
@@ -781,6 +786,9 @@ impl eframe::App for App {
         }
         self.finish_tab_drag(ctx);
         self.draw_floating(ctx);
+        if let Some(updater) = &mut self.updater {
+            updater.update(ctx, self.floating.is_empty());
+        }
         if let Some(import) = &self.file_import {
             let name = import
                 .path

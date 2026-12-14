@@ -93,7 +93,7 @@ try {
         ConvertTo-Json | Set-Content -LiteralPath 'release_manifest.json' -Encoding utf8
     [ordered]@{installer=$setup.FullName;bytes=$setup.Length;sha256=(Get-FileHash $setup.FullName).Hash.ToLowerInvariant();payload_sha256=$hash;
         version=$version;install_scope='current-user';pdf_progid='SimplePDF.PDF';default_directory='%LOCALAPPDATA%\Programs\SimplePDF';
-        install_mode='uninstall-then-install';removes_previous_installation=$true} |
+        install_mode='in-place';legacy_migration='uninstall-then-install'} |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'installer_manifest.json') -Encoding utf8
     Write-Output $setup.FullName
 } finally {
