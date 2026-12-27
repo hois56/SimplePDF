@@ -4,6 +4,13 @@ Windows에서 PDF를 읽고, 문구를 직접 수정하고, Word·Excel·이미�
 
 **[Windows x64 최신 공개 설치 파일](https://github.com/hois56/SimplePDF/releases/latest)** · [포터블 ZIP (이전 버전 1.0.3)](https://github.com/hois56/SimplePDF/releases/download/v1.0.3/SimplePDF-1.0.3-portable.zip)
 
+## 1.1.26 변경 내용
+
+- [수정] 기본 창에서 분리한 창으로, 또는 분리한 창끼리 PDF 탭을 옮길 수 없던 문제를 수정했습니다.
+- [개선] 다른 창의 탭 줄로 끌면 마우스를 놓기 전에 기존 탭이 옆으로 밀리며 새 탭이 들어갈 위치를 보여 주도록 개선했습니다.
+- [수정] 작은 화면에서 인쇄 미리보기 창이 화면 높이를 벗어나는 문제를 수정했습니다.
+- [개선] 자동 업데이트 설치 전과 완료 후에 변경 내용을 확인할 수 있도록 안내창을 개선했습니다.
+
 ## 사용하기
 
 Windows 10 버전 2004 이상 또는 Windows 11에서 설치 파일을 실행하세요. PDF를 더블클릭해서 열려면 Windows 기본 앱 설정에서 `.pdf`에 SimplePDF를 지정하세요. 포터블 버전은 ZIP 전체를 풀고 `SimplePDF.exe`를 실행하세요.

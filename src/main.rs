@@ -28,7 +28,18 @@ const INITIAL_SIZE: [f32; 2] = [1150., 790.];
 
 fn run() -> Result<()> {
     let started = std::time::Instant::now();
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut updated = false;
+    let args: Vec<_> = std::env::args_os()
+        .skip(1)
+        .filter(|a| {
+            if a == "--updated" {
+                updated = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
     let reading = args.first().is_some_and(|s| s == "--reading-check");
     if reading || args.first().is_some_and(|s| s == "--wheel-check") {
         return app::verify_document_wheel(
@@ -118,7 +129,7 @@ fn run() -> Result<()> {
             if let Some(inbox) = inbox {
                 inbox.watch(cc.egui_ctx.clone());
                 app.inbox = Some(inbox);
-                app.updater = Some(updater::Updater::new());
+                app.updater = Some(updater::Updater::new(updated));
             }
             Ok(match shot {
                 Some(output) => Box::new(verify::WindowCheck::new(

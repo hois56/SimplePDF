@@ -232,7 +232,7 @@ pub fn run(dir: &Path) -> Result<()> {
         crate::app::verify_window_workspace()?;
         crate::app::verify_snap_geometry()?;
         crate::app::verify_dock_visuals()?;
-        passed.push("탭 분리·합치기 상태 보존, 문서 분할 렌더·클릭 포커스·탭 교체·닫기");
+        passed.push("탭 줄 진입 시 삽입 미리보기·이탈 복원·위치 확정, 기본 창·분리 창 간 양방향 이동, 합치기·취소·미저장 편집 보존, 분할 렌더·탭 교체·닫기");
         passed.push(
             "열 우선 PDF 표: 화면 가로 행 드래그, 역방향, 셀 사이 공백, 복사, 세로 선택 유지",
         );
@@ -718,9 +718,9 @@ impl eframe::App for WindowCheck {
         if self.workspace {
             let mut result = self
                 .app
-                .native_workspace_probe(ctx, &mut self.stage, self.captured);
+                .native_workspace_probe(ctx, &mut self.stage, self.captured, &self.output);
             if self.frames > 150 && result.as_ref().is_ok_and(|done| !done) {
-                result = Err(anyhow::anyhow!("native workspace verification timed out"));
+                result = Err(anyhow::anyhow!("native workspace verification timed out at stage {}", self.stage));
             }
             if !result.as_ref().is_ok_and(|done| !done) {
                 let msg = match result {

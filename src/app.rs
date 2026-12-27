@@ -47,7 +47,7 @@ enum Cmd {
     SelectTab(usize),
     DetachTab(usize),
     DragTab(usize, TabGrab),
-    ReturnTab,
+    ReturnTab(usize),
     SplitTabs(usize, usize),
     EndSplit,
     CloseTab(usize),
@@ -670,7 +670,7 @@ impl DocumentTab {
             | Cmd::SelectTab(_)
             | Cmd::DetachTab(_)
             | Cmd::DragTab(..)
-            | Cmd::ReturnTab
+            | Cmd::ReturnTab(_)
             | Cmd::SplitTabs(..)
             | Cmd::EndSplit
             | Cmd::CloseTab(_)

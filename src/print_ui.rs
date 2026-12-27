@@ -92,23 +92,41 @@ impl PrintPreview {
             ui.horizontal(|ui| {
                 ui.heading("인쇄");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("✕").on_hover_text("인쇄 닫기").clicked() {close = true;}
+                    if ui.button("×").on_hover_text("인쇄 닫기").clicked() {close = true;}
                 });
             });
             ui.add(Label::new(RichText::new(title).weak()).truncate());
             ui.separator();
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(vec2(232.,height), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(232.);
-                    ScrollArea::vertical().id_salt("print_controls").max_height(height).show(ui, |ui| {
-                        ui.set_width(216.);
-                        self.controls(ui,doc.count());
-                    });
-                });
-                ui.separator();
-                let (canvas, _) = ui.allocate_exact_size(vec2((width-248.).max(320.),height), Sense::hover());
-                self.preview(ui,doc,canvas);
-            });
+            ui.allocate_ui_with_layout(
+                vec2(width, height),
+                Layout::left_to_right(Align::Min),
+                |ui| {
+                    ui.set_height(height);
+                    ui.allocate_ui_with_layout(
+                        vec2(232., height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(232.);
+                            ScrollArea::vertical()
+                                .id_salt("print_controls")
+                                .max_height(height)
+                                .show(ui, |ui| {
+                                    ui.set_width(216.);
+                                    self.controls(ui, doc.count());
+                                });
+                        },
+                    );
+                    let (sep, _) = ui.allocate_exact_size(vec2(8., height), Sense::hover());
+                    ui.painter().vline(
+                        sep.center().x,
+                        sep.y_range(),
+                        ui.visuals().widgets.noninteractive.bg_stroke,
+                    );
+                    let (canvas, _) =
+                        ui.allocate_exact_size(vec2((width - 248.).max(320.), height), Sense::hover());
+                    self.preview(ui, doc, canvas);
+                },
+            );
             if !self.action_error.is_empty() {
                 ui.colored_label(ui.visuals().error_fg_color,&self.action_error);
             }
@@ -410,15 +428,26 @@ pub(crate) fn verify() -> Result<()> {
         texture: None,
     };
     let ctx = Context::default();
-    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(700., 360.));
-    let _ = ctx.run(
-        RawInput {
-            screen_rect: Some(bounds),
-            ..Default::default()
-        },
-        |ctx| {
-            assert!(!preview.show(ctx, &doc, "인쇄 검증 PDF"));
-        },
+    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(900., 640.));
+    let mut modal_rect = Rect::NOTHING;
+    for _ in 0..2 {
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(bounds),
+                ..Default::default()
+            },
+            |ctx| {
+                assert!(!preview.show(ctx, &doc, "인쇄 검증 PDF"));
+                if let Some(resp) = ctx.read_response(Id::new("print_preview")) {
+                    modal_rect = resp.rect;
+                }
+            },
+        );
+    }
+    ensure!(
+        modal_rect.height() > 100. && modal_rect.height() <= bounds.height(),
+        "인쇄 미리보기 창 높이가 화면 범위를 벗어났습니다: {:?}",
+        modal_rect
     );
     ensure!(
         preview

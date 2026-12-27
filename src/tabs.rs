@@ -17,29 +17,142 @@ fn drag_window(ctx: &egui::Context, response: &Response) {
     }
 }
 
+struct TabLayout {
+    first: usize,
+    count: usize,
+    width: f32,
+    start: f32,
+    list_width: f32,
+}
+
+impl TabLayout {
+    fn new(area: Rect, len: usize, active: usize) -> Self {
+        let overflow = area.width() < len as f32 * 96.;
+        let list_width = if overflow { 28. } else { 0. };
+        let available = (area.width() - list_width - 6.).max(1.);
+        let count = ((available / 96.).floor() as usize).clamp(1, len);
+        let count = if overflow { count } else { len };
+        let width = (available / count as f32).min(184.);
+        let first = active.saturating_sub(count / 2).min(len - count);
+        let used = width * count as f32 + list_width;
+        let start = (area.center().x - used * 0.5).max(area.left());
+
+        Self {
+            first,
+            count,
+            width,
+            start,
+            list_width,
+        }
+    }
+
+    fn rect(&self, n: usize, y: f32) -> Rect {
+        let x = self.start + (n as f32 - self.first as f32) * self.width;
+        Rect::from_min_size(pos2(x + 1., y - 14.), vec2((self.width - 2.).max(1.), 28.))
+    }
+
+    fn insertion(&self, x: f32) -> usize {
+        self.first
+            + ((x - self.start) / self.width)
+                .round()
+                .clamp(0., self.count as f32) as usize
+    }
+}
+
+fn tab_parts(rect: Rect) -> (Rect, Rect) {
+    let close = Rect::from_min_max(
+        pos2((rect.right() - 21.).max(rect.left()), rect.top()),
+        rect.max,
+    );
+    (
+        Rect::from_min_max(rect.min, pos2(close.left(), rect.bottom())),
+        close,
+    )
+}
+
+fn paint_tab(
+    ui: &Ui,
+    painter: &Painter,
+    area: Rect,
+    rect: Rect,
+    title: &str,
+    selected: bool,
+    hovered: bool,
+    close_hovered: bool,
+) {
+    let (body, close) = tab_parts(rect);
+    let y = rect.center().y;
+    let paint = painter.with_clip_rect(rect.intersect(area));
+    if selected || hovered {
+        paint.rect_filled(
+            rect,
+            5.,
+            if selected {
+                Color32::from_rgb(228, 236, 247)
+            } else {
+                Color32::from_gray(242)
+            },
+        );
+    }
+    if selected {
+        paint.line_segment(
+            [
+                pos2(rect.left() + 5., rect.bottom() - 1.),
+                pos2(rect.right() - 5., rect.bottom() - 1.),
+            ],
+            Stroke::new(2_f32, Color32::from_rgb(55, 98, 153)),
+        );
+    }
+    let galley = WidgetText::from(title).into_galley(
+        ui,
+        Some(TextWrapMode::Truncate),
+        (body.width() - 8.).max(1.),
+        TextStyle::Button,
+    );
+    paint.with_clip_rect(body.intersect(area)).galley(
+        pos2(
+            body.center().x - galley.size().x * 0.5,
+            y - galley.size().y * 0.5,
+        ),
+        galley,
+        Color32::BLACK,
+    );
+    if close_hovered {
+        paint.rect_filled(
+            Rect::from_center_size(close.center(), vec2(18., 18.)),
+            4.,
+            Color32::from_rgb(211, 220, 232),
+        );
+    }
+
+    let c = close.center();
+    let stroke = Stroke::new(1.4_f32, Color32::from_rgb(63, 73, 88));
+    paint.line_segment([c - vec2(3., 3.), c + vec2(3., 3.)], stroke);
+    paint.line_segment([c + vec2(3., -3.), c + vec2(-3., 3.)], stroke);
+}
+
 fn tab_strip(ui: &mut Ui, area: Rect, labels: &[TabLabel], active: usize) -> Option<Cmd> {
     register_tab_strip(ui.ctx(), area);
     let mut action = None;
-    let overflow = area.width() < labels.len() as f32 * 96.;
-    let list_width = if overflow { 28. } else { 0. };
-    let available = (area.width() - list_width - 6.).max(1.);
-    let count = ((available / 96.).floor() as usize).clamp(1, labels.len());
-    let count = if overflow { count } else { labels.len() };
-    let width = (available / count as f32).min(184.);
-    let first = active.saturating_sub(count / 2).min(labels.len() - count);
-    let used = width * count as f32 + list_width;
-    let start = (area.center().x - used * 0.5).max(area.left());
+    let layout = TabLayout::new(area, labels.len(), active);
+    let TabLayout {
+        first,
+        count,
+        width,
+        start,
+        list_width,
+    } = layout;
+    let overflow = list_width > 0.;
+    if let Some(preview) = dock_preview(ui.ctx()).filter(|p| p.view == ui.ctx().viewport_id()) {
+        preview.paint(ui, area, labels, &layout);
+        return None;
+    }
     let y = area.center().y;
     let background = ui.interact(area, Id::new("tab_drag_strip"), Sense::click_and_drag());
     drag_window(ui.ctx(), &background);
     for (n, label) in labels.iter().enumerate().skip(first).take(count) {
-        let x = start + (n - first) as f32 * width;
-        let rect = Rect::from_min_size(pos2(x + 1., y - 14.), vec2((width - 2.).max(1.), 28.));
-        let close = Rect::from_min_max(
-            pos2((rect.right() - 21.).max(rect.left()), rect.top()),
-            rect.max,
-        );
-        let body = Rect::from_min_max(rect.min, pos2(close.left(), rect.bottom()));
+        let rect = layout.rect(n, y);
+        let (body, close) = tab_parts(rect);
         let tab = ui
             .interact(body, Id::new(("document_tab", n)), Sense::click_and_drag())
             .on_hover_text(&label.detail);
@@ -52,7 +165,7 @@ fn tab_strip(ui: &mut Ui, area: Rect, labels: &[TabLabel], active: usize) -> Opt
         if tab.middle_clicked() || cross.clicked() {
             action = Some(Cmd::CloseTab(n));
         }
-        if label.detached {
+        if label.detached && n == active {
             let key = child_tab_id(ui.ctx().viewport_id());
             ui.ctx().data_mut(|d| d.insert_temp(key, body));
         }
@@ -71,7 +184,7 @@ fn tab_strip(ui: &mut Ui, area: Rect, labels: &[TabLabel], active: usize) -> Opt
             if label.movable {
                 if label.detached {
                     if ui.button("기본 창의 탭으로 합치기").clicked() {
-                        action = Some(Cmd::ReturnTab);
+                        action = Some(Cmd::ReturnTab(n));
                         ui.close_menu();
                     }
                 } else {
@@ -100,55 +213,19 @@ fn tab_strip(ui: &mut Ui, area: Rect, labels: &[TabLabel], active: usize) -> Opt
                 }
             }
         });
-        let paint = ui.painter().with_clip_rect(rect.intersect(area));
-        if n == active || tab.hovered() || cross.hovered() {
-            paint.rect_filled(
-                rect,
-                5.,
-                if n == active {
-                    Color32::from_rgb(228, 236, 247)
-                } else {
-                    Color32::from_gray(242)
-                },
-            );
-        }
-        if n == active {
-            paint.line_segment(
-                [
-                    pos2(rect.left() + 5., rect.bottom() - 1.),
-                    pos2(rect.right() - 5., rect.bottom() - 1.),
-                ],
-                Stroke::new(2_f32, Color32::from_rgb(55, 98, 153)),
-            );
-        }
-        let galley = WidgetText::from(label.title.as_str()).into_galley(
+        paint_tab(
             ui,
-            Some(TextWrapMode::Truncate),
-            (body.width() - 8.).max(1.),
-            TextStyle::Button,
+            ui.painter(),
+            area,
+            rect,
+            &label.title,
+            n == active,
+            tab.hovered() || cross.hovered(),
+            cross.hovered(),
         );
-        paint.with_clip_rect(body.intersect(area)).galley(
-            pos2(
-                body.center().x - galley.size().x * 0.5,
-                y - galley.size().y * 0.5,
-            ),
-            galley,
-            Color32::BLACK,
-        );
-        if cross.hovered() {
-            paint.rect_filled(
-                Rect::from_center_size(close.center(), vec2(18., 18.)),
-                4.,
-                Color32::from_rgb(211, 220, 232),
-            );
-        }
         if !label.detached {
             paint_dock_motion(ui, label.id, rect);
         }
-        let c = close.center();
-        let stroke = Stroke::new(1.4_f32, Color32::from_rgb(63, 73, 88));
-        paint.line_segment([c - vec2(3., 3.), c + vec2(3., 3.)], stroke);
-        paint.line_segment([c + vec2(3., -3.), c + vec2(-3., 3.)], stroke);
     }
     if overflow {
         let rect = Rect::from_min_size(
@@ -278,7 +355,7 @@ pub struct App {
     file_import: Option<FileImport>,
     full: bool,
     closing: bool,
-    floating: Vec<FloatingTab>,
+    floating: Vec<FloatingWindow>,
     tab_drag: Option<DragSource>,
     tab_grab: TabGrab,
     split: Option<[u64; 2]>,
@@ -421,14 +498,13 @@ impl App {
         matches: impl Fn(&PathBuf) -> bool,
         ctx: &egui::Context,
     ) -> bool {
-        if let Some(floating) = self
-            .floating
-            .iter()
-            .find(|f| f.tab.path().is_some_and(&matches))
-        {
-            ctx.send_viewport_cmd_to(floating.viewport(), ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd_to(floating.viewport(), ViewportCommand::Focus);
-            return true;
+        for floating in &mut self.floating {
+            if let Some(i) = floating.tabs.iter().position(|t| t.path().is_some_and(&matches)) {
+                floating.select(i, ctx);
+                ctx.send_viewport_cmd_to(floating.viewport(), ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd_to(floating.viewport(), ViewportCommand::Focus);
+                return true;
+            }
         }
         if let Some(i) = self
             .tabs
@@ -449,7 +525,7 @@ impl App {
         let open_paths: Vec<_> = self
             .tabs
             .iter()
-            .chain(self.floating.iter().map(|f| &f.tab))
+            .chain(self.floating.iter().flat_map(|f| &f.tabs))
             .filter_map(|tab| tab.path().cloned())
             .collect();
         let tab = &self.tabs[self.active];
@@ -515,6 +591,20 @@ impl App {
         Ok(())
     }
 
+    fn begin_shutdown(&mut self, ctx: &egui::Context, hide: bool) {
+        if let Some(updater) = &mut self.updater {
+            updater.install_after_exit();
+        }
+        self.closing = true;
+        for tab in &mut self.tabs {
+            tab.render_worker = None;
+            tab.discard_ahead();
+        }
+        if hide {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+    }
+
     fn close_tab(&mut self, index: usize, ctx: &egui::Context) -> Result<()> {
         if index >= self.tabs.len() {
             return Ok(());
@@ -531,11 +621,13 @@ impl App {
         let closed = self.tabs[index].id;
         let sibling = self.remove_from_split(closed);
         if self.tabs.len() == 1 {
-            let tab = &mut self.tabs[0];
-            let mut empty = DocumentTab::new(self.next_id, tab.base_fonts.clone());
-            self.next_id += 1;
-            empty.book = tab.book;
-            *tab = empty;
+            if !self.floating.is_empty() {
+                self.promote_floating(ctx);
+            } else {
+                self.begin_shutdown(ctx, false);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return Ok(());
+            }
         } else {
             if self.active == index {
                 self.select(
@@ -610,7 +702,7 @@ impl App {
                     }
                 }
             }
-            Cmd::ReturnTab => {}
+            Cmd::ReturnTab(_) => {}
             Cmd::SplitTabs(left, right) => self.start_split(left, right, ctx)?,
             Cmd::EndSplit => self.split = None,
             Cmd::CloseTab(i) => self.close_tab(i, ctx)?,
@@ -644,25 +736,13 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
             match self.exit_window(ctx) {
                 Ok(true) => {
-                    if let Some(floating) = self.floating.first() {
-                        let id = floating.tab.id;
+                    if !self.floating.is_empty() {
                         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                        self.split = None;
-                        self.tabs.clear();
-                        self.active = 0;
-                        self.rejoin(id, ctx);
+                        self.promote_floating(ctx);
                     } else {
                         // All save prompts succeeded. Stop speculative decoding
                         // before the UI releases document handles and the GL context.
-                        if let Some(updater) = &mut self.updater {
-                            updater.install_after_exit();
-                        }
-                        self.closing = true;
-                        for tab in &mut self.tabs {
-                            tab.render_worker = None;
-                            tab.discard_ahead();
-                        }
-                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                        self.begin_shutdown(ctx, true);
                         return;
                     }
                 }
@@ -996,10 +1076,7 @@ pub fn verify_tabs_and_outline(first: &Path, other: &Path) -> Result<()> {
         vec![],
         Modifiers::COMMAND,
     );
-    ensure!(
-        app.tabs.len() == 1 && app.tabs[0].doc.is_none(),
-        "마지막 탭 닫기"
-    );
+    ensure!(app.closing, "마지막 탭 닫기 시 앱 종료");
     Ok(())
 }
 

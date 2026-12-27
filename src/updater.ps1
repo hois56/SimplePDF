@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $repository = 'hois56/SimplePDF'
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F40E14D-6239-463D-9006-D027C4FF2139}_is1'
 $app = $env:SIMPLEPDF_UPDATE_APP
@@ -38,7 +39,8 @@ function Find-Update([version]$installed) {
         [version]([Diagnostics.FileVersionInfo]::GetVersionInfo($setup).ProductVersion.Trim()) -ne $version) {
         throw 'Downloaded SimplePDF installer failed verification.'
     }
-    [Console]::WriteLine((@{ version = $version.ToString(); sha256 = $sha256 } | ConvertTo-Json -Compress))
+    $notes = if ($null -ne $release.body) { [string]$release.body } else { '' }
+    [Console]::WriteLine((@{ version = $version.ToString(); sha256 = $sha256; notes = $notes.Trim() } | ConvertTo-Json -Compress))
 }
 
 function Install-Update {

@@ -1,6 +1,9 @@
 // Separate native windows share this process and move the DocumentTab itself, not a PDF path.
-struct FloatingTab {
-    tab: DocumentTab,
+struct FloatingWindow {
+    view: ViewportId,
+    tabs: Vec<DocumentTab>,
+    active: usize,
+    capture: Option<eframe::egui_glow::CallbackFn>,
     full: bool,
     initial_position: Option<Pos2>,
     last_follow_position: Option<Pos2>,
@@ -9,9 +12,69 @@ struct FloatingTab {
     maximized: bool,
 }
 
-impl FloatingTab {
+impl FloatingWindow {
     fn viewport(&self) -> ViewportId {
-        ViewportId::from_hash_of(("simplepdf_floating", self.tab.id))
+        self.view
+    }
+
+    fn current(&self) -> &DocumentTab {
+        &self.tabs[self.active]
+    }
+
+    fn index(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    fn select(&mut self, index: usize, ctx: &egui::Context) {
+        if index == self.active || index >= self.tabs.len() {
+            return;
+        }
+        self.tabs[self.active].drag = None;
+        self.tabs[self.active].suspend_view();
+        self.active = index;
+        let tab = &mut self.tabs[index];
+        tab.refresh_editor_font = tab.edit.is_some();
+        tab.edit_focus = tab.edit.is_some();
+        ctx.request_repaint_of(self.view);
+    }
+
+    fn remove(&mut self, index: usize, ctx: &egui::Context) -> DocumentTab {
+        if self.active == index && self.tabs.len() > 1 {
+            self.select(
+                if index + 1 < self.tabs.len() {
+                    index + 1
+                } else {
+                    index - 1
+                },
+                ctx,
+            );
+        }
+        let tab = self.tabs.remove(index);
+        if self.active > index {
+            self.active -= 1;
+        }
+        tab
+    }
+
+    fn can_close(&mut self, indices: impl Iterator<Item = usize>) -> Result<bool> {
+        for i in indices {
+            ensure!(self.tabs[i].job.is_none(), "변환을 마친 뒤 닫아 주세요.");
+            if !self.tabs[i].leave()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl DocumentTab {
+    fn moving_between_windows(mut self) -> Self {
+        self.drag = None;
+        self.cmd = None;
+        self.release_page_textures();
+        self.refresh_editor_font = self.edit.is_some();
+        self.edit_focus = self.edit.is_some();
+        self
     }
 }
 
@@ -38,6 +101,20 @@ enum DragSource {
     Main(u64),
     Floating(u64),
     TornOff(u64),
+    Grouped(u64),
+    TornFrom(u64, ViewportId),
+}
+
+impl DragSource {
+    fn id(self) -> u64 {
+        match self {
+            Self::Main(id)
+            | Self::Floating(id)
+            | Self::TornOff(id)
+            | Self::Grouped(id)
+            | Self::TornFrom(id, _) => id,
+        }
+    }
 }
 
 fn strip_id(view: ViewportId) -> Id {
@@ -45,7 +122,11 @@ fn strip_id(view: ViewportId) -> Id {
 }
 
 fn register_tab_strip(ctx: &egui::Context, rect: Rect) {
-    let viewport = ctx.input(|i| i.viewport().inner_rect);
+    let viewport = ctx.input(|i| {
+        i.viewport()
+            .inner_rect
+            .filter(|_| i.viewport().minimized != Some(true))
+    });
     if let Some(window) = viewport {
         let px = ctx.pixels_per_point();
         let global = rect.translate(window.min.to_vec2());
@@ -96,19 +177,117 @@ fn native_drag_cursor() -> Option<(Pos2, bool)> {
     None
 }
 
-fn follow_position(
-    cursor: Pos2,
-    drop_strip: Rect,
-    root_scale: f32,
-    window_scale: f32,
-    anchor: Vec2,
-) -> Pos2 {
-    let mut pos = (cursor.to_vec2() / window_scale).to_pos2() - anchor;
-    if drop_strip.expand(9. * root_scale).contains(cursor) {
-        // Keep the primary tab strip visible as a drop target beneath the pointer.
-        pos.y = (drop_strip.bottom() + 8. * root_scale) / window_scale;
+fn follow_position(cursor: Pos2, window_scale: f32, anchor: Vec2) -> Pos2 {
+    (cursor.to_vec2() / window_scale).to_pos2() - anchor
+}
+
+// A drag owns one preview across all native viewports. Document ownership
+// stays with the source until release, even after the animation settles.
+#[derive(Clone)]
+struct DockPreview {
+    view: ViewportId,
+    id: u64,
+    title: String,
+    slot: usize,
+    empty: bool,
+    origin_x: f32,
+    previous_slot: Option<usize>,
+    started: Instant,
+}
+
+const PREVIEW_ID: &str = "simplepdf_dock_preview";
+
+fn dock_preview(ctx: &egui::Context) -> Option<DockPreview> {
+    ctx.data(|d| d.get_temp(Id::new(PREVIEW_ID)))
+}
+
+fn clear_dock_preview(ctx: &egui::Context) {
+    if let Some(p) = dock_preview(ctx) {
+        ctx.data_mut(|d| d.remove::<DockPreview>(Id::new(PREVIEW_ID)));
+        ctx.request_repaint_of(p.view);
+        ctx.request_repaint();
     }
-    pos
+}
+
+fn dock_index(ctx: &egui::Context, view: ViewportId, id: u64, len: usize) -> usize {
+    dock_preview(ctx)
+        .filter(|p| p.view == view && p.id == id)
+        .map_or(len, |p| p.slot.min(len))
+}
+
+impl DockPreview {
+    fn paint(&self, ui: &Ui, area: Rect, labels: &[TabLabel], original: &TabLayout) {
+        let len = if self.empty { 0 } else { labels.len() };
+        let slot = self.slot.min(len);
+        let next = TabLayout::new(area, len + 1, slot);
+        let previous = self
+            .previous_slot
+            .map(|i| (i, TabLayout::new(area, len + 1, i.min(len))));
+        let t = (self.started.elapsed().as_secs_f32() / DOCK_DURATION as f32).min(1.);
+        let y = area.center().y;
+        let draw_area = Rect::from_min_max(
+            pos2(next.start, area.top()),
+            pos2(next.start + next.width * next.count as f32, area.bottom()),
+        );
+        for (n, label) in labels.iter().take(len).enumerate() {
+            let end = next.rect(n + usize::from(n >= slot), y);
+            let start = previous.as_ref().map_or_else(
+                || original.rect(n, y),
+                |(i, layout)| layout.rect(n + usize::from(n >= *i), y),
+            );
+            let r = dock_frame(start, end, t);
+            if draw_area.intersects(r) {
+                paint_tab(
+                    ui,
+                    ui.painter(),
+                    draw_area,
+                    r,
+                    &label.title,
+                    false,
+                    false,
+                    false,
+                );
+            }
+        }
+        if next.list_width > 0. {
+            ui.painter().text(
+                pos2(draw_area.right() + 14., y),
+                Align2::CENTER_CENTER,
+                "···",
+                TextStyle::Button.resolve(ui.style()),
+                Color32::BLACK,
+            );
+        }
+        let end = next.rect(slot, y);
+        let start = previous.map_or_else(
+            || {
+                let size = end.size() + vec2(16., 8.);
+                let limit = ((area.width() - size.x) * 0.5).max(0.);
+                let x = area.center().x + (self.origin_x - area.width() * 0.5).clamp(-limit, limit);
+                Rect::from_center_size(pos2(x, y + 48.), size)
+            },
+            |(i, layout)| layout.rect(i, y),
+        );
+        let r = dock_frame(start, end, t);
+        let painter = ui
+            .ctx()
+            .layer_painter(LayerId::new(Order::Foreground, Id::new(PREVIEW_ID)));
+        painter.rect_filled(
+            r.translate(vec2(0., 3.)),
+            5.,
+            Color32::from_black_alpha((36. * (1. - t)) as u8),
+        );
+        paint_tab(ui, &painter, r, r, &self.title, true, false, false);
+        painter.rect_stroke(
+            r,
+            5.,
+            Stroke::new(1_f32, Color32::from_rgb(74, 133, 203)),
+            StrokeKind::Inside,
+        );
+        if t < 1. {
+            ui.ctx().request_repaint();
+        }
+    }
 }
 
 impl App {
@@ -153,21 +332,21 @@ impl App {
     }
 
     fn detach(&mut self, index: usize, position: Option<Pos2>, ctx: &egui::Context) -> Result<()> {
-        if !self.tabs.get(index).is_some_and(|t| t.doc.is_some()) {
-            return Ok(());
+        if let Some(tab) = self.take_main_tab(index, ctx) {
+            self.create_floating(tab, position, ctx);
         }
+        Ok(())
+    }
+
+    fn take_main_tab(&mut self, index: usize, ctx: &egui::Context) -> Option<DocumentTab> {
+        self.tabs.get(index)?.doc.as_ref()?;
         let id = self.tabs[index].id;
         let sibling = self.remove_from_split(id);
         if index == self.active && self.tabs.len() > 1 {
             let next = sibling.unwrap_or_else(|| if index > 0 { index - 1 } else { index + 1 });
             self.select(next, ctx);
         }
-        let mut tab = self.tabs.remove(index);
-        tab.drag = None;
-        tab.cmd = None;
-        tab.release_page_textures();
-        tab.refresh_editor_font = tab.edit.is_some();
-        tab.edit_focus = tab.edit.is_some();
+        let tab = self.tabs.remove(index).moving_between_windows();
         if self.tabs.is_empty() {
             self.tabs
                 .push(DocumentTab::new(self.next_id, tab.base_fonts.clone()));
@@ -176,8 +355,18 @@ impl App {
         } else if self.active > index {
             self.active -= 1;
         }
-        let float = FloatingTab {
-            tab,
+        Some(tab)
+    }
+
+    fn create_floating(&mut self, tab: DocumentTab, position: Option<Pos2>, ctx: &egui::Context) {
+        // A tab may leave its original window while other documents remain there.
+        let view = ViewportId::from_hash_of(("simplepdf_floating", self.next_id));
+        self.next_id += 1;
+        let float = FloatingWindow {
+            view,
+            tabs: vec![tab],
+            active: 0,
+            capture: None,
             full: false,
             initial_position: position,
             last_follow_position: position,
@@ -185,33 +374,81 @@ impl App {
             pending_maximize: None,
             maximized: false,
         };
-        let view = float.viewport();
         self.floating.push(float);
         ctx.send_viewport_cmd_to(view, ViewportCommand::Focus);
         ctx.request_repaint();
-        Ok(())
+    }
+
+    fn take_floating_tab(&mut self, id: u64, ctx: &egui::Context) -> Option<DocumentTab> {
+        let (w, i) = self
+            .floating
+            .iter()
+            .enumerate()
+            .find_map(|(w, f)| f.index(id).map(|i| (w, i)))?;
+        let tab = self.floating[w].remove(i, ctx);
+        if self.floating[w].tabs.is_empty() {
+            let f = self.floating.remove(w);
+            ctx.send_viewport_cmd_to(f.view, ViewportCommand::Close);
+        }
+        ctx.request_repaint();
+        Some(tab.moving_between_windows())
+    }
+
+    fn dock_in_window(&mut self, id: u64, view: ViewportId, ctx: &egui::Context) {
+        if !self
+            .floating
+            .iter()
+            .any(|f| f.view == view && f.index(id).is_none())
+        {
+            return;
+        }
+        let tab = if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+            self.take_main_tab(i, ctx)
+        } else {
+            self.take_floating_tab(id, ctx)
+        };
+        let Some(tab) = tab else { return };
+        let dest = self.floating.iter_mut().find(|f| f.view == view).unwrap();
+        let slot = dock_index(ctx, view, id, dest.tabs.len());
+        dest.tabs.insert(slot, tab);
+        dest.active += usize::from(slot <= dest.active);
+        dest.select(slot, ctx);
+        ctx.send_viewport_cmd_to(view, ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
     fn rejoin(&mut self, id: u64, ctx: &egui::Context) {
-        let Some(index) = self.floating.iter().position(|f| f.tab.id == id) else {
+        let Some(tab) = self.take_floating_tab(id, ctx) else {
             return;
         };
-        let float = self.floating.remove(index);
-        ctx.send_viewport_cmd_to(float.viewport(), ViewportCommand::Close);
-        let mut tab = float.tab;
-        tab.drag = None;
-        tab.cmd = None;
-        tab.release_page_textures();
-        tab.refresh_editor_font = tab.edit.is_some();
-        tab.edit_focus = tab.edit.is_some();
         if self.tabs.is_empty() || (self.tabs.len() == 1 && !self.tabs[0].occupied()) {
             self.tabs.clear();
             self.tabs.push(tab);
             self.active = 0;
         } else {
-            self.tabs.push(tab);
-            self.select(self.tabs.len() - 1, ctx);
+            let slot = dock_index(ctx, ViewportId::ROOT, id, self.tabs.len());
+            self.tabs.insert(slot, tab);
+            self.active += usize::from(slot <= self.active);
+            self.select(slot, ctx);
         }
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    // eframe requires a root viewport. When closing it, keep the surviving
+    // window's whole tab group together, including its active selection.
+    fn promote_floating(&mut self, ctx: &egui::Context) {
+        let window = self.floating.remove(0);
+        ctx.send_viewport_cmd_to(window.view, ViewportCommand::Close);
+        self.split = None;
+        self.tabs = window
+            .tabs
+            .into_iter()
+            .map(DocumentTab::moving_between_windows)
+            .collect();
+        self.active = window.active;
+        self.full = window.full;
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         ctx.request_repaint();
@@ -220,11 +457,18 @@ impl App {
     fn draw_floating(&mut self, ctx: &egui::Context) {
         let mut close = vec![];
         let mut merge = vec![];
+        let mut cancel = false;
+        let preview = dock_preview(ctx);
         for entry in &mut self.floating {
-            let id = entry.tab.id;
+            let id = entry.current().id;
             let view = entry.viewport();
             let mut builder = ViewportBuilder::default()
-                .with_title(entry.tab.title())
+                .with_visible(
+                    !preview
+                        .as_ref()
+                        .is_some_and(|p| p.id == id && entry.tabs.len() == 1),
+                )
+                .with_title(entry.current().title())
                 .with_inner_size([960., 700.])
                 .with_min_inner_size([620., 360.])
                 .with_decorations(false);
@@ -238,45 +482,79 @@ impl App {
                 builder = builder.with_icon(icon);
             }
             let mut requested = None;
+            let mut close_window = false;
             let mut native_strip_visible = false;
+            ctx.data_mut(|d| d.remove::<(Rect, f32)>(strip_id(view)));
             ctx.show_viewport_immediate(view, builder, |view_ctx, class| {
                 if class == ViewportClass::Embedded {
                     return;
                 }
-                if let Some(pos) = entry.pending_maximize.take() { view_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos)); view_ctx.send_viewport_cmd(ViewportCommand::Maximized(true)); }
+                if let Some(pos) = entry.pending_maximize.take() {
+                    view_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+                    view_ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+                }
                 entry.maximized = view_ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                entry.tab.poll_job(view_ctx);
-                let dragging_here = matches!(self.tab_drag, Some(DragSource::Floating(tab) | DragSource::TornOff(tab)) if tab == id);
-                if dragging_here && view_ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                    if self.tab_drag.take() == Some(DragSource::TornOff(id)) {
-                        requested = Some(Cmd::ReturnTab);
-                    }
+                for tab in &mut entry.tabs {
+                    tab.poll_job(view_ctx);
+                }
+                let dragging_here = self
+                    .tab_drag
+                    .is_some_and(|src| entry.index(src.id()).is_some());
+                if (dragging_here || preview.as_ref().is_some_and(|p| p.view == view))
+                    && view_ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                {
+                    cancel = true;
                     ctx.request_repaint();
                     return;
                 }
                 if view_ctx.input(|i| i.viewport().close_requested()) {
                     view_ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                    requested = Some(Cmd::CloseCurrent);
+                    close_window = true;
                     return;
                 }
-                let cmd_w = view_ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W));
-                let captions = [TabLabel::from_tab(&entry.tab, true, false)];
-                entry.tab.draw(view_ctx, &captions, 0, &mut entry.full);
+                let shortcut = view_ctx.input_mut(|i| {
+                    let n = entry.tabs.len();
+                    if i.consume_key(Modifiers::COMMAND, Key::W) {
+                        Some(Cmd::CloseCurrent)
+                    } else if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Tab) {
+                        Some(Cmd::SelectTab((entry.active + n - 1) % n))
+                    } else if i.consume_key(Modifiers::COMMAND, Key::Tab) {
+                        Some(Cmd::SelectTab((entry.active + 1) % n))
+                    } else {
+                        None
+                    }
+                });
+                let captions: Vec<_> = entry
+                    .tabs
+                    .iter()
+                    .map(|tab| TabLabel::from_tab(tab, true, false))
+                    .collect();
+                let tab = &mut entry.tabs[entry.active];
+                tab.draw(view_ctx, &captions, entry.active, &mut entry.full);
+                if let Some(callback) = entry.capture.take() {
+                    view_ctx
+                        .layer_painter(LayerId::new(Order::Debug, Id::new("workspace_capture")))
+                        .add(Shape::Callback(PaintCallback {
+                            rect: view_ctx.screen_rect(),
+                            callback: std::sync::Arc::new(callback),
+                        }));
+                }
                 if entry.snap_preview {
-                    Area::new(Id::new(("snap_preview", id))).interactable(false)
+                    Area::new(Id::new(("snap_preview", id)))
+                        .interactable(false)
                         .anchor(Align2::CENTER_TOP, vec2(0., 49.))
                         .show(view_ctx, |ui| {
-                            Frame::popup(ui.style()).fill(Color32::from_rgb(231, 240, 255)).show(ui, |ui| {
-                                ui.label("놓으면 최대화");
-                            });
+                            Frame::popup(ui.style())
+                                .fill(Color32::from_rgb(231, 240, 255))
+                                .show(ui, |ui| {
+                                    ui.label("놓으면 최대화");
+                                });
                         });
                 }
                 native_strip_visible = native_strip(view_ctx).is_some();
-                let cmd = entry.tab.cmd.take();
-                if cmd_w {
-                    requested = Some(Cmd::CloseCurrent);
-                } else if entry.tab.error.is_empty() && entry.tab.prompt.is_none() {
-                    requested = cmd;
+                let cmd = tab.cmd.take();
+                if tab.error.is_empty() && tab.prompt.is_none() && !tab.workspace_open() {
+                    requested = shortcut.or(cmd);
                 }
                 self.pending.extend(view_ctx.input(|i| {
                     i.raw
@@ -288,31 +566,51 @@ impl App {
                         .collect::<Vec<_>>()
                 }));
             });
+            if close_window {
+                match entry.can_close(0..entry.tabs.len()) {
+                    Ok(true) => close.push(view),
+                    Ok(false) => (),
+                    Err(err) => entry.tabs[entry.active].error = err.to_string(),
+                }
+            }
             if let Some(cmd) = requested {
                 let handled = match cmd {
                     Cmd::CloseCurrent | Cmd::CloseTab(_) => {
-                        if entry.tab.job.is_some() {
-                            Err(anyhow::anyhow!("변환을 마친 뒤 닫아 주세요."))
+                        let i = if let Cmd::CloseTab(i) = cmd {
+                            i
                         } else {
-                            entry.tab.leave().map(|ok| {
-                                if ok {
-                                    close.push((id, view));
+                            entry.active
+                        };
+                        entry.can_close(std::iter::once(i)).map(|ok| {
+                            if ok {
+                                if entry.tabs.len() == 1 {
+                                    close.push(view);
+                                } else {
+                                    entry.remove(i, ctx);
+                                    ctx.request_repaint();
                                 }
-                            })
-                        }
+                            }
+                        })
                     }
-                    Cmd::ReturnTab => {
-                        merge.push(id);
+                    Cmd::ReturnTab(i) => {
+                        merge.push(entry.tabs[i].id);
                         Ok(())
                     }
-                    Cmd::DragTab(_, grab) => {
+                    Cmd::DragTab(i, grab) => {
                         if native_strip_visible && self.tab_drag.is_none() {
-                            if entry.maximized {
-                                ctx.send_viewport_cmd_to(view, ViewportCommand::Maximized(false));
-                            }
                             self.tab_grab = grab;
-                            self.tab_drag = Some(DragSource::Floating(id));
-                            entry.last_follow_position = None;
+                            self.tab_drag = Some(if entry.tabs.len() > 1 {
+                                DragSource::Grouped(entry.tabs[i].id)
+                            } else {
+                                if entry.maximized {
+                                    ctx.send_viewport_cmd_to(
+                                        view,
+                                        ViewportCommand::Maximized(false),
+                                    );
+                                }
+                                entry.last_follow_position = None;
+                                DragSource::Floating(id)
+                            });
                             ctx.request_repaint();
                         }
                         Ok(())
@@ -327,21 +625,70 @@ impl App {
                         self.pending.push_back(path);
                         Ok(())
                     }
-                    Cmd::SelectTab(_) => Ok(()),
-                    other => entry.tab.execute(other),
+                    Cmd::SelectTab(i) => {
+                        entry.select(i, ctx);
+                        Ok(())
+                    }
+                    other => entry.tabs[entry.active].execute(other),
                 };
                 if let Err(err) = handled {
-                    entry.tab.error = err.to_string();
+                    entry.tabs[entry.active].error = err.to_string();
                 }
             }
         }
-        for (id, view) in close {
-            self.floating.retain(|f| f.tab.id != id);
+        if cancel {
+            self.cancel_tab_drag(ctx);
+        }
+        let closed_any = !close.is_empty();
+        for view in close {
+            self.floating.retain(|f| f.view != view);
             ctx.send_viewport_cmd_to(view, ViewportCommand::Close);
+        }
+        if closed_any
+            && self.floating.is_empty()
+            && self.tabs.len() == 1
+            && !self.tabs[0].occupied()
+        {
+            self.begin_shutdown(ctx, false);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
         }
         for id in merge {
             self.rejoin(id, ctx);
         }
+    }
+
+    fn cancel_tab_drag(&mut self, ctx: &egui::Context) {
+        clear_dock_preview(ctx);
+        let Some(source) = self.tab_drag.take() else {
+            return;
+        };
+        match source {
+            DragSource::TornOff(id) => self.rejoin(id, ctx),
+            DragSource::TornFrom(id, view) => self.dock_in_window(id, view, ctx),
+            _ => (),
+        }
+        for f in &mut self.floating {
+            f.snap_preview = false;
+        }
+    }
+
+    fn floating_target(
+        &self,
+        id: u64,
+        cursor: Pos2,
+        ctx: &egui::Context,
+    ) -> Option<(ViewportId, Rect, f32)> {
+        let snap = native_snap_target(cursor).is_some();
+        self.floating
+            .iter()
+            .rev()
+            .filter(|f| f.index(id).is_none())
+            .find_map(|f| {
+                let (rect, scale) = ctx.data(|d| d.get_temp::<(Rect, f32)>(strip_id(f.view)))?;
+                (rect.contains(cursor) || (!snap && rect.expand(9. * scale).contains(cursor)))
+                    .then_some((f.view, rect, scale))
+            })
     }
 
     fn finish_tab_drag(&mut self, ctx: &egui::Context) {
@@ -350,24 +697,17 @@ impl App {
         }
         // The new native viewport can take focus during the drag.
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            if let Some(DragSource::TornOff(id)) = self.tab_drag.take() {
-                self.rejoin(id, ctx);
-            }
+            self.cancel_tab_drag(ctx);
             return;
         }
         let Some((physical, held)) = native_drag_cursor() else {
-            self.tab_drag = None;
+            self.cancel_tab_drag(ctx);
             return;
         };
-        if let Some((target, scale)) = native_strip(ctx) {
-            if let Err(e) = self.advance_tab_pointer(physical, held, target, scale, ctx) {
-                self.tab_drag = None;
-                self.tabs[self.active].error = e.to_string();
-            }
-        } else if held {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        } else {
-            self.tab_drag = None;
+        let (target, scale) = native_strip(ctx).unwrap_or((Rect::NOTHING, ctx.pixels_per_point()));
+        if let Err(e) = self.advance_tab_pointer(physical, held, target, scale, ctx) {
+            self.cancel_tab_drag(ctx);
+            self.tabs[self.active].error = e.to_string();
         }
     }
 
@@ -386,25 +726,24 @@ impl App {
             self.tab_drag = None;
             return self.drop_tab(source, cursor, target, scale, ctx);
         }
-        if let DragSource::Main(id) = source {
+        let id = source.id();
+        let initial = follow_position(cursor, scale, self.tab_grab.estimate());
+        if let DragSource::Main(_) = source {
             if !target.expand2(vec2(10., 7.) * scale).contains(cursor) {
                 if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
-                    self.detach(
-                        index,
-                        Some(follow_position(
-                            cursor,
-                            target,
-                            scale,
-                            scale,
-                            self.tab_grab.estimate(),
-                        )),
-                        ctx,
-                    )?;
+                    self.detach(index, Some(initial), ctx)?;
                     self.tab_drag = Some(DragSource::TornOff(id));
                 }
             }
-        } else if let DragSource::Floating(id) | DragSource::TornOff(id) = source {
-            if let Some(entry) = self.floating.iter_mut().find(|f| f.tab.id == id) {
+        } else if let DragSource::Grouped(_) = source {
+            if let Some(view) = self.group_origin_outside(id, cursor, ctx) {
+                if let Some(tab) = self.take_floating_tab(id, ctx) {
+                    self.create_floating(tab, Some(initial), ctx);
+                    self.tab_drag = Some(DragSource::TornFrom(id, view));
+                }
+            }
+        } else {
+            if let Some(entry) = self.floating.iter_mut().find(|f| f.current().id == id) {
                 let view = entry.viewport();
                 let key = strip_id(view);
                 let child_scale = ctx
@@ -414,9 +753,8 @@ impl App {
                 let bounds = ctx.data(|d| d.get_temp::<Rect>(child_key));
                 let anchor =
                     bounds.map_or_else(|| self.tab_grab.estimate(), |r| self.tab_grab.in_tab(r));
-                let pos = follow_position(cursor, target, scale, child_scale, anchor);
-                entry.snap_preview =
-                    !target.contains(cursor) && native_snap_target(cursor).is_some();
+                let pos = follow_position(cursor, child_scale, anchor);
+                entry.snap_preview = native_snap_target(cursor).is_some();
                 if entry
                     .last_follow_position
                     .is_none_or(|old| old.distance_sq(pos) > 0.2)
@@ -426,8 +764,83 @@ impl App {
                 }
             }
         }
+        self.preview_tab_drag(id, cursor, target, scale, ctx);
         ctx.request_repaint_after(Duration::from_millis(16));
         Ok(())
+    }
+
+    fn preview_tab_drag(
+        &mut self,
+        id: u64,
+        cursor: Pos2,
+        target: Rect,
+        scale: f32,
+        ctx: &egui::Context,
+    ) {
+        let Some(source) = self
+            .floating
+            .iter()
+            .find(|f| f.tabs.len() == 1 && f.current().id == id)
+        else {
+            clear_dock_preview(ctx);
+            return;
+        };
+        let (view, rect, px, tabs, active) = if let Some((view, r, px)) =
+            self.floating_target(id, cursor, ctx)
+        {
+            let dest = self.floating.iter().find(|f| f.view == view).unwrap();
+            (view, r, px, &dest.tabs, dest.active)
+        } else if target.contains(cursor)
+            || (native_snap_target(cursor).is_none() && target.expand(9. * scale).contains(cursor))
+        {
+            (ViewportId::ROOT, target, scale, &self.tabs, self.active)
+        } else {
+            clear_dock_preview(ctx);
+            return;
+        };
+        let empty = tabs.len() == 1 && !tabs[0].occupied();
+        let area = Rect::from_min_size(Pos2::ZERO, rect.size() / px);
+        let x = (cursor.x - rect.left()) / px;
+        // Use the unshifted positions so opening the gap cannot change its own hit test.
+        let slot = if empty {
+            0
+        } else {
+            TabLayout::new(area, tabs.len(), active).insertion(x)
+        };
+        let old = dock_preview(ctx).filter(|p| p.id == id && p.view == view);
+        if old
+            .as_ref()
+            .is_some_and(|p| p.slot == slot && p.empty == empty)
+        {
+            return;
+        }
+        let preview = DockPreview {
+            view,
+            id,
+            title: source.current().title(),
+            slot,
+            empty,
+            origin_x: x,
+            previous_slot: old.map(|p| p.slot),
+            started: Instant::now(),
+        };
+        if preview.previous_slot.is_none() {
+            ctx.send_viewport_cmd_to(view, ViewportCommand::Focus);
+        }
+        ctx.data_mut(|d| d.insert_temp(Id::new(PREVIEW_ID), preview));
+        ctx.request_repaint_of(view);
+        ctx.request_repaint();
+    }
+
+    fn group_origin_outside(
+        &self,
+        id: u64,
+        cursor: Pos2,
+        ctx: &egui::Context,
+    ) -> Option<ViewportId> {
+        let f = self.floating.iter().find(|f| f.index(id).is_some())?;
+        let (r, scale) = ctx.data(|d| d.get_temp::<(Rect, f32)>(strip_id(f.view)))?;
+        (!r.expand2(vec2(10., 7.) * scale).contains(cursor)).then_some(f.view)
     }
 
     fn drop_tab(
@@ -438,30 +851,51 @@ impl App {
         scale: f32,
         ctx: &egui::Context,
     ) -> Result<()> {
+        let id = source.id();
+        if let Some(f) = self.floating.iter_mut().find(|f| f.index(id).is_some()) {
+            f.snap_preview = false;
+        }
+        if let Some((view, _, _)) = self.floating_target(id, screen, ctx) {
+            self.dock_in_window(id, view, ctx);
+            clear_dock_preview(ctx);
+            return Ok(());
+        }
+        let snap = native_snap_target(screen);
         let can_dock = target.contains(screen)
-            || (native_snap_target(screen).is_none() && target.expand(9. * scale).contains(screen));
+            || (snap.is_none() && target.expand(9. * scale).contains(screen));
+        if source != DragSource::Main(id) && can_dock {
+            if dock_preview(ctx).is_some_and(|p| p.view == ViewportId::ROOT && p.id == id) {
+                self.rejoin(id, ctx);
+            } else {
+                self.animated_rejoin(id, screen, target, scale, ctx);
+            }
+            clear_dock_preview(ctx);
+            return Ok(());
+        }
+        clear_dock_preview(ctx);
+        // Fast releases can skip the intermediate tear-off frame.
+        let pos = follow_position(screen, scale, self.tab_grab.estimate());
         match source {
-            DragSource::Floating(id) | DragSource::TornOff(id) => {
-                if let Some(f) = self.floating.iter_mut().find(|f| f.tab.id == id) {
-                    f.snap_preview = false;
+            DragSource::Main(_) => {
+                if target.expand2(vec2(10., 7.) * scale).contains(screen) {
+                    return Ok(());
                 }
-                if can_dock {
-                    self.animated_rejoin(id, screen, target, scale, ctx);
-                } else if let Some(work) = native_snap_target(screen) {
-                    self.maximize_floating(id, work, scale, ctx);
-                }
-            }
-            DragSource::Main(id) if !target.expand2(vec2(10., 7.) * scale).contains(screen) => {
                 if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
-                    let location =
-                        follow_position(screen, target, scale, scale, self.tab_grab.estimate());
-                    self.detach(index, Some(location), ctx)?;
-                    if let Some(work) = native_snap_target(screen) {
-                        self.maximize_floating(id, work, scale, ctx);
-                    }
+                    self.detach(index, Some(pos), ctx)?;
                 }
             }
-            _ => {}
+            DragSource::Grouped(_) => {
+                if self.group_origin_outside(id, screen, ctx).is_none() {
+                    return Ok(());
+                }
+                if let Some(tab) = self.take_floating_tab(id, ctx) {
+                    self.create_floating(tab, Some(pos), ctx);
+                }
+            }
+            _ => (),
+        }
+        if let Some(work) = snap {
+            self.maximize_floating(id, work, scale, ctx);
         }
         Ok(())
     }
@@ -569,7 +1003,7 @@ impl App {
         scale: f32,
         ctx: &egui::Context,
     ) {
-        if let Some(float) = self.floating.iter().find(|f| f.tab.id == id) {
+        if let Some(float) = self.floating.iter().find(|f| f.index(id).is_some()) {
             if let Some(root) = ctx.input(|i| i.viewport().inner_rect) {
                 let key = strip_id(float.viewport());
                 let source = ctx
@@ -600,7 +1034,7 @@ impl App {
     }
 
     fn maximize_floating(&mut self, id: u64, work: Rect, root_scale: f32, ctx: &egui::Context) {
-        if let Some(f) = self.floating.iter_mut().find(|f| f.tab.id == id) {
+        if let Some(f) = self.floating.iter_mut().find(|f| f.index(id).is_some()) {
             let key = strip_id(f.viewport());
             let scale = ctx
                 .data(|d| d.get_temp::<(Rect, f32)>(key))
